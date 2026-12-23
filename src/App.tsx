@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  COLORED_SUITS,
+  COLOR_LABELS_JA,
   DEFAULT_GAME_CONFIG,
   advanceToNextRound,
   applyBetAction,
+  calculateColorStrength,
+  calculateHandColorStrengthSum,
   calculateTargetValue,
   chooseRoundMode,
   clearMatchRecords,
@@ -16,8 +20,10 @@ import {
   createSeatObservation,
   evaluateHand,
   executeSwapChoice,
+  formatCardJa,
   getAvailableBetActions,
   getAvailableModesForR3,
+  hasStrongestColor,
   loadMatchRecords,
   matchStateToRecord,
   modeLabelJa,
@@ -54,6 +60,7 @@ export const App: React.FC = () => {
   const [match, setMatch] = useState<MatchState>(() => createMatch(DEFAULT_GAME_CONFIG));
   const [records, setRecords] = useState<MatchRecord[]>(() => loadMatchRecords());
   const [activeModal, setActiveModal] = useState<ModalKind>(null);
+  const [showIntroBanner, setShowIntroBanner] = useState(true);
 
   // セットフェーズ中の仮スロット: [0]=左(3番目), [1]=中(2番目), [2]=右(1番目)
   const [draftSlots, setDraftSlots] = useState<[Card | null, Card | null, Card | null]>([
@@ -61,6 +68,8 @@ export const App: React.FC = () => {
     null,
     null,
   ]);
+  // すり替え実行中の選択候補ID
+  const [swapSelectionId, setSwapSelectionId] = useState<string | null>(null);
 
   // 公開・交換アニメーション制御
   const prevRevealedRef = useRef<readonly [boolean, boolean, boolean]>([false, false, false]);
@@ -70,16 +79,24 @@ export const App: React.FC = () => {
   const savedMatchIdRef = useRef<string | null>(null);
   const cpuStepCounterRef = useRef(0);
 
-  // プレイヤー向けのサニタイズ済みビュー（相手の伏せ札・控え・実交換は存在しない）
+  // プレイヤー向けのサニタイズ済みビュー（相手の伏せ札・控え・秘密交換・非公開使用済は存在しない）
   const obs = useMemo(() => createSeatObservation(match, 'player'), [match]);
 
-  // ラウンド切替時に仮スロットをリセット
+  // ラウンド切替時に仮スロット等をリセット
   useEffect(() => {
     setDraftSlots([null, null, null]);
+    setSwapSelectionId(null);
     prevRevealedRef.current = [false, false, false];
     setJustRevealedIdx(null);
     setJustSwapped(false);
   }, [match.matchId, obs.round]);
+
+  // すり替えフェーズに入ったら初期選択をクリア
+  useEffect(() => {
+    if (obs.phase !== 'swap_execute') {
+      setSwapSelectionId(null);
+    }
+  }, [obs.phase]);
 
   // カード公開アニメーション（新規公開されたスロットのみ）
   useEffect(() => {
@@ -93,7 +110,7 @@ export const App: React.FC = () => {
     prevRevealedRef.current = obs.revealedSlots;
     if (newlyOpened !== null) {
       setJustRevealedIdx(newlyOpened);
-      const timer = window.setTimeout(() => setJustRevealedIdx(null), 320);
+      const timer = window.setTimeout(() => setJustRevealedIdx(null), 350);
       return () => window.clearTimeout(timer);
     }
   }, [obs.revealedSlots]);
@@ -111,7 +128,7 @@ export const App: React.FC = () => {
     }
   }, [match]);
 
-  // CPUの自動進行（R3モード選択・ベット手番・すり替え実行）
+  // CPUの自動進行（R3モード選択・ベット手番・すり替え実行［先手→後手順］）
   useEffect(() => {
     const phase = match.currentRound.phase;
     const isCpuModeSelect =
@@ -120,9 +137,7 @@ export const App: React.FC = () => {
       (phase === 'bet_1' || phase === 'bet_2' || phase === 'bet_3') &&
       match.currentRound.betting?.currentTurn === 'cpu';
     const isCpuSwapExec =
-      phase === 'swap_execute' &&
-      match.currentRound.swap.declarations.cpu === true &&
-      !match.currentRound.swap.executed.cpu;
+      phase === 'swap_execute' && match.currentRound.swap.currentExecutor === 'cpu';
 
     if (!isCpuModeSelect && !isCpuBetTurn && !isCpuSwapExec) return;
 
@@ -155,8 +170,7 @@ export const App: React.FC = () => {
         }
         if (
           cPhase === 'swap_execute' &&
-          curr.currentRound.swap.declarations.cpu === true &&
-          !curr.currentRound.swap.executed.cpu
+          curr.currentRound.swap.currentExecutor === 'cpu'
         ) {
           const cpuObs = createSeatObservation(curr, 'cpu');
           const cardId = cpuChooseSwapCard(
@@ -168,7 +182,7 @@ export const App: React.FC = () => {
         }
         return curr;
       });
-    }, 320);
+    }, 360);
 
     return () => window.clearTimeout(timer);
   }, [match]);
@@ -176,6 +190,7 @@ export const App: React.FC = () => {
   const startNewMatch = (nextConfig?: GameConfig) => {
     const cfg = nextConfig ?? { ...config, seed: '' };
     setConfig(cfg);
+    setShowIntroBanner(true);
     savedMatchIdRef.current = null;
     cpuStepCounterRef.current = 0;
     setMatch(createMatch(cfg));
@@ -227,13 +242,13 @@ export const App: React.FC = () => {
 
   const handleConfirmSlots = () => {
     if (!draftSlots[0] || !draftSlots[1] || !draftSlots[2]) return;
+    setShowIntroBanner(false);
     const playerIds: [string, string, string] = [
       draftSlots[0].id,
       draftSlots[1].id,
       draftSlots[2].id,
     ];
     setMatch((curr) => {
-      // CPUも同時セット（プレイヤーの選択を見ずに観測から決定）
       const cpuObs = createSeatObservation(curr, 'cpu');
       const cpuRng = createRng(`${curr.seed}::cpu-set-r${curr.currentRound.round}`);
       const cpuIds = cpuChooseSlots(cpuObs, cpuRng, curr.config.cpuDifficulty);
@@ -253,7 +268,6 @@ export const App: React.FC = () => {
 
   const handleSwapDeclare = (declareSwap: boolean) => {
     setMatch((curr) => {
-      // CPUの宣言はプレイヤー宣言前の完全ブラインド観測で決定
       const cpuObs = createSeatObservation(curr, 'cpu');
       const cpuRng = createRng(`${curr.seed}::cpu-swapdec-r${curr.currentRound.round}`);
       const cpuDec = cpuChooseSwapDeclaration(
@@ -267,24 +281,70 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleSwapExecute = (chosenCardId: string) => {
+  const handleSwapConfirm = () => {
+    if (!swapSelectionId) return;
+    const chosenId = swapSelectionId;
+    setSwapSelectionId(null);
     setJustSwapped(true);
-    window.setTimeout(() => setJustSwapped(false), 320);
-    setMatch((curr) => executeSwapChoice(curr, 'player', chosenCardId));
+    window.setTimeout(() => setJustSwapped(false), 350);
+    setMatch((curr) => executeSwapChoice(curr, 'player', chosenId));
   };
 
   const handleNextRound = () => {
     setMatch((curr) => advanceToNextRound(curr));
   };
 
-  // プレイヤーの現在3枚の役プレビュー
-  const playerPreviewEval = useMemo(() => {
-    if (obs.ownSlots) return evaluateHand(obs.ownSlots);
-    if (draftSlots[0] && draftSlots[1] && draftSlots[2]) {
-      return evaluateHand([draftSlots[0], draftSlots[1], draftSlots[2]]);
+  const isPlayerSwapTurn =
+    obs.phase === 'swap_execute' && obs.swapExecuteTurn === 'player';
+
+  const strongestSet = useMemo(
+    () => new Set<string>(obs.colorStrength.strongestColors),
+    [obs.colorStrength.strongestColors],
+  );
+
+  const carriedIdSet = useMemo(
+    () => new Set(obs.ownCarriedOver.map((c) => c.id)),
+    [obs.ownCarriedOver],
+  );
+
+  // プレイヤーの現在3枚の役・色強さプレビュー
+  const playerPreview = useMemo(() => {
+    const trio: readonly [Card, Card, Card] | null = obs.ownSlots
+      ? obs.ownSlots
+      : draftSlots[0] && draftSlots[1] && draftSlots[2]
+        ? [draftSlots[0], draftSlots[1], draftSlots[2]]
+        : null;
+    if (!trio) return null;
+    return {
+      eval: evaluateHand(trio),
+      colorSum: calculateHandColorStrengthSum(trio, obs.colorStrength),
+      hasStrongest: hasStrongestColor(trio, obs.colorStrength),
+    };
+  }, [obs.ownSlots, draftSlots, obs.colorStrength]);
+
+  // すり替え候補のプレビュー説明
+  const swapPreviewText = useMemo(() => {
+    if (!isPlayerSwapTurn || !obs.ownSlots || !swapSelectionId) return null;
+    const oldLeft = obs.ownSlots[0];
+    if (swapSelectionId === oldLeft.id) {
+      return `フリ（元の左札 ${formatCardJa(oldLeft)} のまま・非公開）`;
+    }
+    const res = obs.ownReserve.find((c) => c.id === swapSelectionId);
+    if (res) {
+      return `控えと秘密交換：${formatCardJa(res)} を左へ（相手には非公開・控え2枚維持）`;
+    }
+    const pub = obs.publicCards.find((c) => c.id === swapSelectionId);
+    if (pub) {
+      const nextPub = obs.publicCards.map((c) => (c.id === pub.id ? oldLeft : c));
+      const nextStr = calculateColorStrength(nextPub);
+      const nextStrongest =
+        nextStr.strongestColors.length > 0
+          ? nextStr.strongestColors.map((c) => COLOR_LABELS_JA[c]).join('・')
+          : 'なし';
+      return `公開札と交換：${formatCardJa(pub)} を取り ${formatCardJa(oldLeft)} を公開へ（交換後の最強色：${nextStrongest}）`;
     }
     return null;
-  }, [obs.ownSlots, draftSlots]);
+  }, [isPlayerSwapTurn, obs.ownSlots, obs.ownReserve, obs.publicCards, swapSelectionId]);
 
   const availableBetActions = useMemo(
     () => getAvailableBetActions(match, 'player'),
@@ -298,17 +358,18 @@ export const App: React.FC = () => {
 
   const rLabel = roundLabelJa(obs.round, obs.isSuddenDeath);
   const lastLog = match.logs[match.logs.length - 1]?.text ?? '';
+  const totalUsedCount = obs.visibleUsedCards.length + obs.hiddenUsedCardCount;
+  const maxPublicInRound = obs.initialPublicCount + 3;
 
-  // 初心者向け「今何を選ぶか」ガイド文
   const guideText = useMemo(() => {
     switch (obs.phase) {
       case 'mode_select':
         return obs.modeChooser === 'player'
-          ? 'R3の勝利条件を選んでください（手札と公開10枚を確認できます）'
+          ? `R3の勝利条件を選んでください（手札5枚・初期公開${obs.publicCards.length}枚を確認できます）`
           : 'CPUがR3の勝利条件を選択中…';
       case 'set_cards': {
         if (nextFillSlotIdx === 2) {
-          return '手札5枚から【①右：最初に公開する札】をタップしてください';
+          return '手札5枚から【①右：最初に公開する札】をタップ（残る2枚は次Rへ持ち越し）';
         }
         if (nextFillSlotIdx === 1) {
           return '次に【②中：2番目に公開する札】をタップしてください';
@@ -316,7 +377,7 @@ export const App: React.FC = () => {
         if (nextFillSlotIdx === 0) {
           return '最後に【③左：伏せ札（すり替え枠）】をタップしてください';
         }
-        return '3枚セット完了！「この3枚で決定」で同時公開へ進みます';
+        return '3枚セット完了！「この3枚で決定」で1枚目公開＋新公開札追加へ進みます';
       }
       case 'bet_1':
       case 'bet_2':
@@ -325,19 +386,19 @@ export const App: React.FC = () => {
           return 'CPUが思考中…';
         }
         if (obs.betting.facingRaise) {
-          return `CPUがレイズ（勝負pt ${obs.currentPot}）。コール・リレイズ・フォールドから選んでください`;
+          return `CPUがレイズ（勝負pt ${obs.currentPot}）。コール・リレイズ・フォールドを選択`;
         }
         return obs.phase === 'bet_3'
-          ? '最終ベット：チェック（勝負へ）またはレイズ（+1pt）を選んでください'
-          : 'あなたの番：チェック または レイズ（+1pt）を選んでください';
+          ? '最終ベット：チェック（勝負へ）またはレイズ（+1pt）を選択'
+          : 'あなたの番：チェック または レイズ（+1pt）を選択';
       }
       case 'swap_declare':
-        return `すり替えタイム：左の伏せ札をすり替える宣言をしますか？（負けると相手+${obs.config.swapPenalty}pt）`;
+        return `すり替えタイム：控え2枚・フリ・公開札交換のいずれかを狙うなら宣言（敗北時+${obs.config.swapPenalty}pt）`;
       case 'swap_execute':
-        if (obs.ownSwapDeclared && !obs.ownSwapExecuted) {
-          return '左の伏せ札にする1枚を選んでください（元の札を選ぶと「フリ」になります）';
+        if (isPlayerSwapTurn) {
+          return '左札にする1枚を選択（下の候補 または 中央の共通公開札をタップ）';
         }
-        return 'CPUがすり替えを実行中…';
+        return 'CPUがすり替えを実行中（先手→後手順）…';
       case 'round_end':
         return 'ラウンド終了。結果を確認して次のラウンドへ進んでください';
       case 'match_end':
@@ -345,12 +406,17 @@ export const App: React.FC = () => {
           ? 'あなたの勝利です！試遊記録を自動保存しました'
           : 'CPUの勝利です。再戦や試遊記録の集計を確認できます';
     }
-  }, [obs, nextFillSlotIdx, match.winner]);
+  }, [obs, nextFillSlotIdx, isPlayerSwapTurn, match.winner]);
 
   const draftIdSet = useMemo(
     () => new Set(draftSlots.filter((c): c is Card => c !== null).map((c) => c.id)),
     [draftSlots],
   );
+
+  const strongestLabel =
+    obs.colorStrength.strongestColors.length > 0
+      ? obs.colorStrength.strongestColors.map((c) => COLOR_LABELS_JA[c]).join('・')
+      : 'なし';
 
   return (
     <div className="app-shell">
@@ -373,10 +439,10 @@ export const App: React.FC = () => {
 
         <nav className="nav-actions" aria-label="メニュー">
           <button type="button" className="nav-btn" onClick={() => setActiveModal('rules')}>
-            ルール・役
+            ルール
           </button>
           <button type="button" className="nav-btn" onClick={() => setActiveModal('remaining')}>
-            残数
+            残数・使用済
           </button>
           <button type="button" className="nav-btn" onClick={() => setActiveModal('log')}>
             ログ
@@ -397,6 +463,25 @@ export const App: React.FC = () => {
         </nav>
       </header>
 
+      {/* ===== R1 New Rule Intro Banner (Carryover & Used Cards) ===== */}
+      {showIntroBanner && obs.round === 1 && obs.phase === 'set_cards' && (
+        <div className="intro-banner" role="region" aria-label="30枚版ルール案内">
+          <span className="intro-banner-text">
+            <strong>【30枚版】</strong>
+            4色1〜7＋無色0/8。<strong>セットした3枚は試合中使用済み</strong>となり再配布されず、
+            <strong>使わなかった控え2枚は次Rへ持ち越し</strong>（SDで使用済みリセット）。
+            公開ごとに共通公開札が1枚増え、<strong>最強色を含む勝者は倍率後+1pt</strong>！
+          </span>
+          <button
+            type="button"
+            className="intro-close-btn"
+            onClick={() => setShowIntroBanner(false)}
+          >
+            OK
+          </button>
+        </div>
+      )}
+
       {/* ===== Main RPG Card Table ===== */}
       <main className="table-arena">
         {/* --- Opponent (CPU) 3 Slots --- */}
@@ -406,7 +491,14 @@ export const App: React.FC = () => {
               CPU
               <span className="diff-tag">{DIFF_LABEL_JA[obs.config.cpuDifficulty]}</span>
             </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div className="seat-badges">
+              {obs.publicSwapEvents
+                .filter((ev) => ev.actor === 'cpu')
+                .map((ev, i) => (
+                  <span key={i} className="pub-swap-pill">
+                    公開交換：{formatCardJa(ev.takenCard)}取得
+                  </span>
+                ))}
               {obs.swapDeclarationsRevealed && obs.opponentSwapDeclared !== null && (
                 <span
                   className={`swap-badge ${
@@ -418,7 +510,13 @@ export const App: React.FC = () => {
               )}
               {obs.roundResult && !obs.roundResult.endedByFold && obs.roundResult.cpuHand && (
                 <span className="hand-eval-tag">
-                  合計 {obs.roundResult.cpuHand.sum}・{obs.roundResult.cpuHand.labelJa}
+                  合計 {obs.roundResult.cpuHand.sum}
+                  {obs.roundResult.cpuHand.rank !== 'none'
+                    ? `・${obs.roundResult.cpuHand.labelJa}`
+                    : ''}
+                  {obs.roundResult.cpuColorStrengthSum !== null
+                    ? ` (色${obs.roundResult.cpuColorStrengthSum})`
+                    : ''}
                 </span>
               )}
             </div>
@@ -443,6 +541,7 @@ export const App: React.FC = () => {
                   <ArcanaCard
                     card={visibleCard}
                     orderBadge={idx === 2 ? '1st' : idx === 1 ? '2nd' : '3rd'}
+                    isStrongest={visibleCard !== null && strongestSet.has(visibleCard.color)}
                     animation={anim}
                   />
                 </div>
@@ -451,37 +550,87 @@ export const App: React.FC = () => {
           </div>
         </section>
 
-        {/* --- Center Pot & Compact Public 10 Strip --- */}
-        <section className="center-strip" aria-label="勝負ポイントと公開札">
+        {/* --- Center Pot, Color Strength & Progressive Public Cards --- */}
+        <section
+          className={`center-strip ${isPlayerSwapTurn ? 'center-strip-swap-active' : ''}`}
+          aria-label="勝負ポイント・色の強さ・共通公開札"
+        >
           <div className="pot-row">
             <div className="pot-box">
-              <span className="pot-label">現在の勝負pt</span>
+              <span className="pot-label">勝負pt</span>
               <span className="pot-value">{obs.currentPot}pt</span>
             </div>
             <div className="pot-meta">
               <span>公開 {obs.revealedCount}/3</span>
-              <span>累計レイズ +{obs.totalRaises}</span>
-              {obs.betting && (
-                <span>
-                  段階レイズ {obs.betting.stageRaises}/{obs.config.maxRaisesPerStage}
-                </span>
-              )}
+              <span>レイズ +{obs.totalRaises}</span>
+              <span>山札 {obs.drawPileCount}</span>
+              <span>使用済 {totalUsedCount}</span>
             </div>
           </div>
 
+          {/* Color Strength Bar */}
+          <div className="color-strength-bar" aria-label="色の強さ">
+            <div className="strength-chips">
+              {COLORED_SUITS.map((suit) => {
+                const count = obs.colorStrength.counts[suit];
+                const isTop = strongestSet.has(suit);
+                return (
+                  <span
+                    key={suit}
+                    className={`strength-chip chip-${suit} ${isTop ? 'strength-top' : ''}`}
+                  >
+                    <ColorEmblem color={suit} className="strength-emblem" />
+                    <span>{COLOR_LABELS_JA[suit]}</span>
+                    <strong>{count}</strong>
+                  </span>
+                );
+              })}
+            </div>
+            <span className="strongest-badge">
+              最強色：{strongestLabel}
+              {obs.colorStrength.strongestColors.length > 0 ? ' (+1pt)' : ''}
+            </span>
+          </div>
+
+          {/* Progressive Public Cards Strip (clickable during swap_execute!) */}
           <div className="public-strip">
-            <span className="public-strip-label">公開10枚</span>
-            <div className="public-cards-grid" aria-label="公開札10枚">
-              {obs.publicCards.map((c) => (
-                <div
-                  key={c.id}
-                  className={`mini-pub-card card-${c.color}`}
-                  title={`公開札: ${c.color} ${c.number}`}
-                >
-                  <ColorEmblem color={c.color} className="mini-pub-emblem" />
-                  <span>{c.number}</span>
-                </div>
-              ))}
+            <span className="public-strip-label">
+              公開 {obs.publicCards.length}/{maxPublicInRound}
+            </span>
+            <div className="public-cards-grid" aria-label="共通公開札">
+              {obs.publicCards.map((c) => {
+                const isNew = c.id === obs.lastAddedPublicCardId;
+                const isPicked = isPlayerSwapTurn && swapSelectionId === c.id;
+                const cls = `mini-pub-card card-${c.color} ${isNew ? 'mini-pub-new' : ''} ${
+                  isPlayerSwapTurn ? 'mini-pub-selectable' : ''
+                } ${isPicked ? 'mini-pub-selected' : ''}`;
+                if (isPlayerSwapTurn) {
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className={cls}
+                      onClick={() => setSwapSelectionId(c.id)}
+                      aria-label={`公開札 ${formatCardJa(c)} と交換`}
+                    >
+                      {isNew && <span className="mini-new-dot">NEW</span>}
+                      <ColorEmblem color={c.color} className="mini-pub-emblem" />
+                      <span>{c.number}</span>
+                    </button>
+                  );
+                }
+                return (
+                  <div
+                    key={c.id}
+                    className={cls}
+                    title={`共通公開札: ${formatCardJa(c)}`}
+                  >
+                    {isNew && <span className="mini-new-dot">NEW</span>}
+                    <ColorEmblem color={c.color} className="mini-pub-emblem" />
+                    <span>{c.number}</span>
+                  </div>
+                );
+              })}
             </div>
             <button
               type="button"
@@ -497,7 +646,7 @@ export const App: React.FC = () => {
         <section className="seat-zone" aria-label="あなたの盤面">
           <div className="seat-header">
             <span className="seat-name">あなた</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div className="seat-badges">
               {obs.swapDeclarationsRevealed && obs.ownSwapDeclared !== null && (
                 <span
                   className={`swap-badge ${
@@ -507,12 +656,14 @@ export const App: React.FC = () => {
                   {obs.ownSwapDeclared ? 'すり替え宣言' : '宣言なし'}
                 </span>
               )}
-              {playerPreviewEval && (
+              {playerPreview && (
                 <span className="hand-eval-tag">
-                  合計 {playerPreviewEval.sum}
-                  {playerPreviewEval.rank !== 'none'
-                    ? `・${playerPreviewEval.labelJa} ×${playerPreviewEval.multiplier}`
+                  合計 {playerPreview.eval.sum}
+                  {playerPreview.eval.rank !== 'none'
+                    ? `・${playerPreview.eval.labelJa} ×${playerPreview.eval.multiplier}`
                     : ''}
+                  {` (色${playerPreview.colorSum})`}
+                  {playerPreview.hasStrongest ? ' ★+1pt' : ''}
                 </span>
               )}
             </div>
@@ -542,6 +693,7 @@ export const App: React.FC = () => {
                       <ArcanaCard
                         card={card}
                         orderBadge={idx === 2 ? '1st' : idx === 1 ? '2nd' : '3rd'}
+                        isStrongest={strongestSet.has(card.color)}
                         animation={anim}
                         onClick={
                           obs.phase === 'set_cards'
@@ -564,10 +716,15 @@ export const App: React.FC = () => {
 
             {obs.ownSlots && obs.ownReserve.length > 0 && (
               <div className="reserve-box" aria-label="あなたの控え2枚">
-                <span className="reserve-title">控え（秘密）</span>
+                <span className="reserve-title">控え（次R持越）</span>
                 <div className="reserve-cards">
                   {obs.ownReserve.map((c) => (
-                    <ArcanaCard key={c.id} card={c} size="sm" />
+                    <ArcanaCard
+                      key={c.id}
+                      card={c}
+                      size="sm"
+                      isStrongest={strongestSet.has(c.color)}
+                    />
                   ))}
                 </div>
               </div>
@@ -588,7 +745,13 @@ export const App: React.FC = () => {
           <>
             <div className="hand-picker-row">
               {obs.ownDealtHand.map((card) => (
-                <ArcanaCard key={card.id} card={card} size="sm" />
+                <ArcanaCard
+                  key={card.id}
+                  card={card}
+                  size="sm"
+                  isCarried={carriedIdSet.has(card.id)}
+                  isStrongest={strongestSet.has(card.color)}
+                />
               ))}
             </div>
             <div className="btn-row">
@@ -617,6 +780,8 @@ export const App: React.FC = () => {
                   card={card}
                   size="sm"
                   selected={draftIdSet.has(card.id)}
+                  isCarried={carriedIdSet.has(card.id)}
+                  isStrongest={strongestSet.has(card.color)}
                   onClick={() => handleToggleHandCard(card)}
                 />
               ))}
@@ -669,7 +834,8 @@ export const App: React.FC = () => {
                   className="action-btn btn-raise"
                   onClick={() => handleBet('raise')}
                 >
-                  {obs.betting.facingRaise ? 'リレイズ' : 'レイズ'}（+1pt）
+                  {obs.betting.facingRaise ? 'リレイズ' : 'レイズ'}（+1pt →{' '}
+                  {obs.currentPot + 1}pt）
                 </button>
               )}
               {availableBetActions.includes('fold') && (
@@ -684,7 +850,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
-        {/* Swap Declaration Phase */}
+        {/* Swap Declare Phase */}
         {obs.phase === 'swap_declare' && obs.ownSwapDeclared === null && (
           <div className="btn-row">
             <button
@@ -692,11 +858,11 @@ export const App: React.FC = () => {
               className="action-btn btn-swap"
               onClick={() => handleSwapDeclare(true)}
             >
-              すり替え宣言する（敗北時+{obs.config.swapPenalty}pt）
+              すり替えを宣言する（負けると+{obs.config.swapPenalty}pt）
             </button>
             <button
               type="button"
-              className="action-btn btn-check"
+              className="action-btn btn-secondary"
               onClick={() => handleSwapDeclare(false)}
             >
               宣言しない
@@ -704,78 +870,108 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Swap Execution Phase (Player declared) */}
-        {obs.phase === 'swap_execute' &&
-          obs.ownSwapDeclared &&
-          !obs.ownSwapExecuted &&
-          obs.ownSlots && (
-            <div className="hand-picker-row" aria-label="すり替え候補3枚">
-              {[obs.ownSlots[0], ...obs.ownReserve].map((cand, i) => {
-                const isOriginal = i === 0;
-                const candEval = evaluateHand([
-                  cand,
-                  obs.ownSlots![1],
-                  obs.ownSlots![2],
-                ]);
-                return (
-                  <div
-                    key={cand.id}
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      gap: 4,
-                    }}
-                  >
+        {/* Swap Execute Phase (Fake / Reserve / Public Swap) */}
+        {isPlayerSwapTurn && obs.ownSlots && (
+          <div className="swap-exec-dock">
+            <div className="swap-candidates-row">
+              <div className="swap-group">
+                <span className="swap-group-label">元の左札（フリ）</span>
+                <ArcanaCard
+                  card={obs.ownSlots[0]}
+                  size="sm"
+                  selected={swapSelectionId === obs.ownSlots[0].id}
+                  onClick={() => setSwapSelectionId(obs.ownSlots![0].id)}
+                />
+              </div>
+              <div className="swap-group">
+                <span className="swap-group-label">控えと秘密交換</span>
+                <div className="swap-group-cards">
+                  {obs.ownReserve.map((c) => (
                     <ArcanaCard
-                      card={cand}
+                      key={c.id}
+                      card={c}
                       size="sm"
-                      onClick={() => handleSwapExecute(cand.id)}
+                      selected={swapSelectionId === c.id}
+                      onClick={() => setSwapSelectionId(c.id)}
                     />
-                    <span className="slot-label">
-                      {isOriginal ? '元の左（フリ）' : `控え${i}`}・計{candEval.sum}
-                    </span>
-                  </div>
-                );
-              })}
+                  ))}
+                </div>
+              </div>
+              <div className="swap-group swap-group-pub-hint">
+                <span className="swap-group-label">公開札と交換</span>
+                <span className="swap-pub-tip">
+                  中央の共通公開札（{obs.publicCards.length}枚）からタップで選択可
+                </span>
+              </div>
             </div>
-          )}
+            <div className="swap-confirm-row">
+              <span className="swap-preview-text">
+                {swapPreviewText ?? '交換先（またはフリ）を選んでください'}
+              </span>
+              <button
+                type="button"
+                className="action-btn btn-swap"
+                disabled={!swapSelectionId}
+                onClick={handleSwapConfirm}
+              >
+                この選択で確定
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Round End / Match End */}
-        {(obs.phase === 'round_end' || obs.phase === 'match_end') &&
-          obs.roundResult && (
-            <>
-              <div className="result-banner">{obs.roundResult.summaryJa}</div>
-              <div className="btn-row">
-                {obs.phase === 'round_end' ? (
+        {(obs.phase === 'round_end' || obs.phase === 'match_end') && obs.roundResult && (
+          <div className="result-banner">
+            <div className="result-text-wrap">
+              <div className="result-headline">{obs.roundResult.summaryJa}</div>
+              <div className="result-breakdown">
+                <span>基本 {obs.roundResult.basePot}pt</span>
+                {obs.roundResult.roleMultiplier > 1 && (
+                  <span>役倍率 ×{obs.roundResult.roleMultiplier}</span>
+                )}
+                {obs.roundResult.colorBonusPoints > 0 && (
+                  <span className="breakdown-bonus">
+                    最強色ボーナス +{obs.roundResult.colorBonusPoints}pt
+                  </span>
+                )}
+                {obs.roundResult.swapPenaltyPoints > 0 && (
+                  <span className="breakdown-penalty">
+                    すり替えペナルティ +{obs.roundResult.swapPenaltyPoints}pt
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="btn-row">
+              {obs.phase === 'round_end' ? (
+                <button
+                  type="button"
+                  className="action-btn btn-gold"
+                  onClick={handleNextRound}
+                >
+                  {obs.round >= 3 ? 'サドンデスへ進む' : `R${obs.round + 1}へ進む`}
+                </button>
+              ) : (
+                <>
                   <button
                     type="button"
                     className="action-btn btn-gold"
-                    onClick={handleNextRound}
+                    onClick={() => startNewMatch()}
                   >
-                    {obs.round >= 3 ? 'サドンデスへ進む' : `R${obs.round + 1} へ進む`}
+                    もう一度対戦する
                   </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="action-btn btn-gold"
-                      onClick={() => startNewMatch()}
-                    >
-                      もう一戦（再戦）
-                    </button>
-                    <button
-                      type="button"
-                      className="action-btn btn-secondary"
-                      onClick={() => setActiveModal('stats')}
-                    >
-                      試遊記録を見る
-                    </button>
-                  </>
-                )}
-              </div>
-            </>
-          )}
+                  <button
+                    type="button"
+                    className="action-btn btn-secondary"
+                    onClick={() => setActiveModal('stats')}
+                  >
+                    試遊記録・統計を見る
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
       </footer>
 
       {/* ===== Modals ===== */}
@@ -791,13 +987,21 @@ export const App: React.FC = () => {
       {activeModal === 'settings' && (
         <SettingsModal
           config={config}
-          onApply={(next) => startNewMatch(next)}
+          seedInput={config.seed}
+          onApply={(partial, seed) => {
+            startNewMatch({
+              ...config,
+              ...partial,
+              seed,
+            });
+          }}
           onClose={() => setActiveModal(null)}
         />
       )}
       {activeModal === 'stats' && (
         <StatsModal
           records={records}
+          config={config}
           onClearRecords={() => {
             clearMatchRecords();
             setRecords([]);
@@ -808,3 +1012,5 @@ export const App: React.FC = () => {
     </div>
   );
 };
+
+export default App;

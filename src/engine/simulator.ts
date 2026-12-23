@@ -98,7 +98,6 @@ export function simulateSingleCpuMatch(
       const action = cpuChooseBetAction(obs, allowed, aiRng[actor], diff[actor]);
       state = applyBetAction(state, actor, action);
     } else if (round.phase === 'swap_declare') {
-      // 両者が互いの選択を知らずに同時決定
       const pObs = createSeatObservation(state, 'player');
       const cObs = createSeatObservation(state, 'cpu');
       const pDec = cpuChooseSwapDeclaration(pObs, aiRng.player, diff.player);
@@ -106,17 +105,14 @@ export function simulateSingleCpuMatch(
       state = submitSwapDeclaration(state, 'player', pDec);
       state = submitSwapDeclaration(state, 'cpu', cDec);
     } else if (round.phase === 'swap_execute') {
-      for (const seat of ['player', 'cpu'] as const) {
-        if (
-          state.currentRound.phase === 'swap_execute' &&
-          state.currentRound.swap.declarations[seat] === true &&
-          !state.currentRound.swap.executed[seat]
-        ) {
-          const obs = createSeatObservation(state, seat);
-          const chosenId = cpuChooseSwapCard(obs, aiRng[seat], diff[seat]);
-          state = executeSwapChoice(state, seat, chosenId);
-        }
+      // 先手→後手の確定順序で1名ずつ実行
+      const execSeat = round.swap.currentExecutor;
+      if (!execSeat) {
+        throw new Error('No currentExecutor in swap_execute phase');
       }
+      const obs = createSeatObservation(state, execSeat);
+      const chosenId = cpuChooseSwapCard(obs, aiRng[execSeat], diff[execSeat]);
+      state = executeSwapChoice(state, execSeat, chosenId);
     } else if (round.phase === 'round_end') {
       state = advanceToNextRound(state);
     }

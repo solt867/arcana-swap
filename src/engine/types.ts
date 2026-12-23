@@ -1,14 +1,24 @@
-export type CardColor = 'red' | 'blue' | 'green' | 'yellow' | 'white';
+export type ColoredSuit = 'red' | 'blue' | 'green' | 'yellow';
+export type CardColor = ColoredSuit | 'colorless';
+
+export const COLORED_SUITS: readonly ColoredSuit[] = [
+  'red',
+  'blue',
+  'green',
+  'yellow',
+] as const;
 
 export const CARD_COLORS: readonly CardColor[] = [
   'red',
   'blue',
   'green',
   'yellow',
-  'white',
+  'colorless',
 ] as const;
 
-export const CARD_NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+export const COLORED_NUMBERS = [1, 2, 3, 4, 5, 6, 7] as const;
+export const COLORLESS_NUMBERS = [0, 8] as const;
+export const CARD_NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7, 8] as const;
 export type CardNumber = (typeof CARD_NUMBERS)[number];
 
 export interface Card {
@@ -25,7 +35,11 @@ export type CpuDifficulty = 'easy' | 'normal' | 'hard';
 
 export type TiePayoutMode = 'zero' | 'half';
 
+export type InitialPublicCount = 3 | 4 | 5;
+
 export interface GameConfig {
+  /** 初期共通公開札枚数（3/4/5、既定5） */
+  initialPublicCount: InitialPublicCount;
   /** 各ベット段階での両者合計の最大レイズ回数（デフォルト2） */
   maxRaisesPerStage: number;
   /** すり替え宣言側が敗北・フォールドした際の相手への加算pt（倍率適用後、デフォルト1） */
@@ -43,6 +57,7 @@ export interface GameConfig {
 }
 
 export const DEFAULT_GAME_CONFIG: GameConfig = {
+  initialPublicCount: 5,
   maxRaisesPerStage: 2,
   swapPenalty: 1,
   tiePayoutMode: 'zero',
@@ -66,6 +81,14 @@ export interface HandEvaluation {
   readonly sum: number;
   readonly maxCard: number;
   readonly labelJa: string;
+}
+
+export type ColorStrengthMap = Record<CardColor, number>;
+
+export interface ColorStrengthSummary {
+  readonly counts: ColorStrengthMap;
+  readonly maxStrength: number;
+  readonly strongestColors: readonly ColoredSuit[];
 }
 
 export type BetActionType = 'check' | 'raise' | 'call' | 'fold';
@@ -101,13 +124,36 @@ export interface BettingState {
   readonly stageComplete: boolean;
 }
 
+export type SwapKind = 'none' | 'fake' | 'reserve' | 'public';
+
+export interface PublicSwapEvent {
+  readonly actor: Seat;
+  readonly takenCard: Card;
+  readonly placedCard: Card;
+}
+
 export interface SwapState {
   readonly reached: boolean;
   readonly declarations: Record<Seat, boolean | null>;
   readonly declarationsRevealed: boolean;
+  /** 実行順（両者宣言時はラウンド先手→後手） */
+  readonly executeOrder: readonly Seat[];
+  /** 現在すり替えを実行すべきシート */
+  readonly currentExecutor: Seat | null;
   readonly executed: Record<Seat, boolean>;
-  /** 内部記録用（プレイ中は相手・UI・CPU観測に絶対公開しない） */
+  /** 内部記録用（fake / reserve は相手・UI・CPU観測に絶対公開しない） */
+  readonly swapKind: Record<Seat, SwapKind>;
+  /** 内部互換フラグ（actualSwapped: reserve または public なら true, fake なら false, 未宣言は null） */
   readonly actualSwapped: Record<Seat, boolean | null>;
+  /** 公開札との交換イベント（双方に公開される） */
+  readonly publicSwapEvents: readonly PublicSwapEvent[];
+}
+
+export interface UsedCardRecord {
+  readonly card: Card;
+  readonly round: number;
+  readonly owner: Seat;
+  readonly wasRevealed: boolean;
 }
 
 export interface RoundResult {
@@ -115,20 +161,31 @@ export interface RoundResult {
   readonly isSuddenDeath: boolean;
   readonly mode: RoundMode;
   readonly target: number | null;
+  readonly initialPublicCount: number;
+  readonly finalPublicCount: number;
   readonly winner: Seat | 'tie';
   readonly endedByFold: boolean;
   readonly foldedBy: Seat | null;
   readonly basePot: number;
+  readonly roleMultiplier: number;
+  readonly colorBonusPoints: number;
+  readonly colorBonusAwardedTo: Seat | null;
+  readonly strongestColorsAtShowdown: readonly ColoredSuit[];
+  readonly swapPenaltyPoints: number;
+  readonly swapPenaltyAppliedTo: Seat | null;
   readonly playerPoints: number;
   readonly cpuPoints: number;
   readonly playerHand: HandEvaluation | null;
   readonly cpuHand: HandEvaluation | null;
+  readonly playerColorStrengthSum: number | null;
+  readonly cpuColorStrengthSum: number | null;
   readonly totalRaises: number;
   readonly swapReached: boolean;
   readonly swapDeclared: Record<Seat, boolean>;
+  readonly swapKind: Record<Seat, SwapKind>;
   readonly actualSwapped: Record<Seat, boolean | null>;
+  readonly publicSwapEvents: readonly PublicSwapEvent[];
   readonly postSwapFoldBy: Seat | null;
-  readonly swapPenaltyAppliedTo: Seat | null;
   readonly summaryJa: string;
 }
 
@@ -140,11 +197,13 @@ export interface BattleLogEntry {
 }
 
 export interface PlayerRoundData {
-  /** 配られた5枚（セット確定前） */
+  /** 前ラウンドから持ち越した控え2枚（R1は空） */
+  readonly carriedOver: readonly Card[];
+  /** 配られた5枚（持ち越し2枚＋新規補充3枚、R1は新規5枚） */
   readonly dealtHand: readonly Card[];
   /** セットされた3枚: [0]=左(3番目公開/すり替え対象), [1]=中(2番目公開), [2]=右(1番目公開) */
   readonly slots: readonly [Card, Card, Card] | null;
-  /** 秘密裏に保持している残り2枚 */
+  /** 秘密裏に保持している残り2枚（次ラウンドへ持ち越し） */
   readonly reserve: readonly Card[];
 }
 
@@ -153,9 +212,16 @@ export interface RoundState {
   readonly isSuddenDeath: boolean;
   readonly mode: RoundMode | null;
   readonly modeChooser: Seat | null;
+  /** ラウンド開始時の初期公開札から計算・固定された設定値 */
   readonly target: number | null;
+  readonly initialPublicCount: number;
   readonly phase: RoundPhase;
+  /** 現在の共通公開札（5→6→7→8と増加） */
   readonly publicCards: readonly Card[];
+  /** 直近で追加・置かれた公開札のID（UI演出用） */
+  readonly lastAddedPublicCardId: string | null;
+  /** このラウンドの共通山札（内部管理、UI・CPU観測には枚数のみ公開） */
+  readonly drawPile: readonly Card[];
   /** 各スロットが公開済みか [0]=左, [1]=中, [2]=右 */
   readonly revealedSlots: readonly [boolean, boolean, boolean];
   readonly revealedCount: number;
@@ -172,6 +238,10 @@ export interface MatchState {
   readonly seed: string;
   readonly config: GameConfig;
   readonly scores: Record<Seat, number>;
+  /** 試合内の使用済み札（サドンデス開始時にリセット） */
+  readonly usedCards: readonly UsedCardRecord[];
+  /** 次ラウンドへ持ち越す控え2枚ずつ */
+  readonly carriedOverReserve: Record<Seat, readonly Card[]>;
   readonly currentRound: RoundState;
   readonly completedRounds: readonly RoundResult[];
   readonly logs: readonly BattleLogEntry[];
@@ -180,9 +250,37 @@ export interface MatchState {
   readonly finishedAt: string | null;
 }
 
+export interface SanitizedRoundResult {
+  readonly round: number;
+  readonly isSuddenDeath: boolean;
+  readonly mode: RoundMode;
+  readonly target: number | null;
+  readonly winner: Seat | 'tie';
+  readonly endedByFold: boolean;
+  readonly foldedBy: Seat | null;
+  readonly basePot: number;
+  readonly roleMultiplier: number;
+  readonly colorBonusPoints: number;
+  readonly colorBonusAwardedTo: Seat | null;
+  readonly strongestColorsAtShowdown: readonly ColoredSuit[];
+  readonly swapPenaltyPoints: number;
+  readonly swapPenaltyAppliedTo: Seat | null;
+  readonly playerPoints: number;
+  readonly cpuPoints: number;
+  /** フォールド決着時は相手の手札役を出さない（null） */
+  readonly playerHand: HandEvaluation | null;
+  readonly cpuHand: HandEvaluation | null;
+  readonly playerColorStrengthSum: number | null;
+  readonly cpuColorStrengthSum: number | null;
+  readonly totalRaises: number;
+  readonly swapDeclared: Record<Seat, boolean>;
+  readonly publicSwapEvents: readonly PublicSwapEvent[];
+  readonly summaryJa: string;
+}
+
 /**
  * CPU・プレイヤーUIに渡すサニタイズ済み観測データ。
- * 相手の伏せ札・残り2枚・実交換の有無は型レベルで存在しない。
+ * 相手の伏せ札・残り2枚・相手の控え交換/フリの区別・非公開使用済み札の中身は型レベルで存在しない。
  */
 export interface SeatObservation {
   readonly seat: Seat;
@@ -191,10 +289,19 @@ export interface SeatObservation {
   readonly mode: RoundMode | null;
   readonly modeChooser: Seat | null;
   readonly target: number | null;
+  readonly initialPublicCount: number;
   readonly phase: RoundPhase;
   readonly scores: Readonly<Record<Seat, number>>;
   readonly config: Readonly<GameConfig>;
   readonly publicCards: readonly Card[];
+  readonly lastAddedPublicCardId: string | null;
+  readonly drawPileCount: number;
+  readonly colorStrength: ColorStrengthSummary;
+  /** 観測可能な使用済み札（公開済み札＋自分が過去ラウンドで使用した札） */
+  readonly visibleUsedCards: readonly Card[];
+  /** 相手がフォールド等で非公開のまま除外した使用済み札の枚数 */
+  readonly hiddenUsedCardCount: number;
+  readonly ownCarriedOver: readonly Card[];
   readonly ownDealtHand: readonly Card[];
   readonly ownSlots: readonly [Card, Card, Card] | null;
   readonly ownReserve: readonly Card[];
@@ -211,29 +318,11 @@ export interface SeatObservation {
   /** 両者確定後のみ公開、それ以前は null */
   readonly opponentSwapDeclared: boolean | null;
   readonly swapDeclarationsRevealed: boolean;
+  readonly swapExecuteTurn: Seat | null;
   readonly ownSwapExecuted: boolean;
   readonly opponentSwapExecuted: boolean;
+  readonly publicSwapEvents: readonly PublicSwapEvent[];
   readonly roundResult: SanitizedRoundResult | null;
-}
-
-export interface SanitizedRoundResult {
-  readonly round: number;
-  readonly isSuddenDeath: boolean;
-  readonly mode: RoundMode;
-  readonly target: number | null;
-  readonly winner: Seat | 'tie';
-  readonly endedByFold: boolean;
-  readonly foldedBy: Seat | null;
-  readonly basePot: number;
-  readonly playerPoints: number;
-  readonly cpuPoints: number;
-  /** フォールド決着時は相手の手札役を出さない（null） */
-  readonly playerHand: HandEvaluation | null;
-  readonly cpuHand: HandEvaluation | null;
-  readonly totalRaises: number;
-  readonly swapDeclared: Record<Seat, boolean>;
-  readonly swapPenaltyAppliedTo: Seat | null;
-  readonly summaryJa: string;
 }
 
 export interface RemainingCounts {

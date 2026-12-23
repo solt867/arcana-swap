@@ -1,5 +1,7 @@
+import { calculateHandColorStrengthSum, hasStrongestColor } from './deck';
 import type {
   Card,
+  ColorStrengthSummary,
   HandEvaluation,
   HandRank,
   RoundMode,
@@ -15,25 +17,25 @@ export const HAND_RANK_INFO: Record<
     labelJa: 'ストレートフラッシュ',
     multiplier: 3,
     isAbsolute: true,
-    descriptionJa: '同色かつ連続3数字（9-0は非連続）。絶対勝利 ×3',
+    descriptionJa: '同色(4色)かつ連続3数字。絶対勝利 ×3',
   },
   three_of_a_kind: {
     labelJa: 'スリーカード',
     multiplier: 2,
     isAbsolute: true,
-    descriptionJa: '同じ数字3枚。絶対勝利 ×2',
+    descriptionJa: '同じ数字3枚（1〜7）。絶対勝利 ×2',
   },
   flush: {
     labelJa: 'フラッシュ',
     multiplier: 1.5,
     isAbsolute: false,
-    descriptionJa: '同じ色3枚。勝利時獲得pt ×1.5',
+    descriptionJa: '同じ色3枚（無色は非対応）。勝利時獲得pt ×1.5',
   },
   straight: {
     labelJa: 'ストレート',
     multiplier: 1.5,
     isAbsolute: false,
-    descriptionJa: '連続3数字（順不同・9-0非連続）。勝利時獲得pt ×1.5',
+    descriptionJa: '連続3数字（順不同・0-1-2 / 6-7-8 含む）。勝利時獲得pt ×1.5',
   },
   none: {
     labelJa: '役なし',
@@ -44,7 +46,8 @@ export const HAND_RANK_INFO: Record<
 };
 
 /**
- * 3枚のカードから役・倍率・合計・最大札を判定する
+ * 3枚のカードから役・倍率・合計・最大札を判定する。
+ * 無色(colorless: 0, 8)はフラッシュには寄与しないが、ストレート(0-1-2, 6-7-8含む)と合計には寄与する。
  */
 export function evaluateHand(cards: readonly [Card, Card, Card]): HandEvaluation {
   const [c1, c2, c3] = cards;
@@ -52,8 +55,11 @@ export function evaluateHand(cards: readonly [Card, Card, Card]): HandEvaluation
   const sum = c1.number + c2.number + c3.number;
   const maxCard = nums[2];
 
-  const isFlush = c1.color === c2.color && c2.color === c3.color;
-  // 9と0はつながらない（ソート後の連続のみ）
+  const isFlush =
+    c1.color !== 'colorless' &&
+    c1.color === c2.color &&
+    c2.color === c3.color;
+  // ソート後の連続のみ（8と0はつながらない。0-1-2、6-7-8は成立）
   const isStraight = nums[1] === nums[0] + 1 && nums[2] === nums[1] + 1;
   const isThree = nums[0] === nums[1] && nums[1] === nums[2];
 
@@ -85,13 +91,15 @@ export interface ShowdownComparison {
 }
 
 /**
- * ショーダウンの勝敗判定
+ * ショーダウンの勝敗判定（色の強さ合計によるタイブレーク対応）
  */
 export function compareShowdownHands(
   playerHand: HandEvaluation,
   cpuHand: HandEvaluation,
   mode: RoundMode,
   target: number | null,
+  playerColorStrengthSum = 0,
+  cpuColorStrengthSum = 0,
 ): ShowdownComparison {
   // 1. 絶対勝利の比較
   if (playerHand.isAbsolute || cpuHand.isAbsolute) {
@@ -118,7 +126,16 @@ export function compareShowdownHands(
         reasonJa: `同種絶対役対決（合計 ${playerHand.sum} vs ${cpuHand.sum}）`,
       };
     }
-    return { winner: 'tie', reasonJa: '同種絶対役・同合計で引き分け' };
+    // 同じ絶対役・同合計なら色の強さ合計が大きい側
+    if (playerColorStrengthSum !== cpuColorStrengthSum) {
+      const winner: Seat =
+        playerColorStrengthSum > cpuColorStrengthSum ? 'player' : 'cpu';
+      return {
+        winner,
+        reasonJa: `同種絶対役・同合計・色強さ比較（${playerColorStrengthSum} vs ${cpuColorStrengthSum}）`,
+      };
+    }
+    return { winner: 'tie', reasonJa: '同種絶対役・同合計・同色強さで引き分け' };
   }
 
   // 2. 通常モード比較
@@ -130,6 +147,14 @@ export function compareShowdownHands(
         reasonJa: `合計勝負（${playerHand.sum} vs ${cpuHand.sum}）`,
       };
     }
+    if (playerColorStrengthSum !== cpuColorStrengthSum) {
+      const winner: Seat =
+        playerColorStrengthSum > cpuColorStrengthSum ? 'player' : 'cpu';
+      return {
+        winner,
+        reasonJa: `同合計・色強さ合計比較（${playerColorStrengthSum} vs ${cpuColorStrengthSum}）`,
+      };
+    }
     if (playerHand.maxCard !== cpuHand.maxCard) {
       const winner: Seat =
         playerHand.maxCard > cpuHand.maxCard ? 'player' : 'cpu';
@@ -138,7 +163,7 @@ export function compareShowdownHands(
         reasonJa: `同合計・最大札比較（${playerHand.maxCard} vs ${cpuHand.maxCard}）`,
       };
     }
-    return { winner: 'tie', reasonJa: '同合計・同最大札で引き分け' };
+    return { winner: 'tie', reasonJa: '同合計・同色強さ・同最大札で引き分け' };
   }
 
   if (mode === 'target') {
@@ -164,6 +189,15 @@ export function compareShowdownHands(
         reasonJa: `同差・設定値${target}以下優先`,
       };
     }
+    // 次に3枚の色の強さ合計を比較
+    if (playerColorStrengthSum !== cpuColorStrengthSum) {
+      const winner: Seat =
+        playerColorStrengthSum > cpuColorStrengthSum ? 'player' : 'cpu';
+      return {
+        winner,
+        reasonJa: `同差・色強さ合計比較（${playerColorStrengthSum} vs ${cpuColorStrengthSum}）`,
+      };
+    }
     // 次に最大札を比較
     if (playerHand.maxCard !== cpuHand.maxCard) {
       const winner: Seat =
@@ -173,7 +207,7 @@ export function compareShowdownHands(
         reasonJa: `同差・最大札比較（${playerHand.maxCard} vs ${cpuHand.maxCard}）`,
       };
     }
-    return { winner: 'tie', reasonJa: '同差・同最大札で引き分け' };
+    return { winner: 'tie', reasonJa: '同差・同色強さ・同最大札で引き分け' };
   }
 
   // low_sum (将来の実験用モード)
@@ -184,6 +218,14 @@ export function compareShowdownHands(
       reasonJa: `最小合計勝負（${playerHand.sum} vs ${cpuHand.sum}）`,
     };
   }
+  if (playerColorStrengthSum !== cpuColorStrengthSum) {
+    const winner: Seat =
+      playerColorStrengthSum > cpuColorStrengthSum ? 'player' : 'cpu';
+    return {
+      winner,
+      reasonJa: `同合計・色強さ合計比較（${playerColorStrengthSum} vs ${cpuColorStrengthSum}）`,
+    };
+  }
   if (playerHand.maxCard !== cpuHand.maxCard) {
     const winner: Seat =
       playerHand.maxCard < cpuHand.maxCard ? 'player' : 'cpu';
@@ -192,7 +234,7 @@ export function compareShowdownHands(
       reasonJa: `同合計・最小最大札比較（${playerHand.maxCard} vs ${cpuHand.maxCard}）`,
     };
   }
-  return { winner: 'tie', reasonJa: '同合計・同最大札で引き分け' };
+  return { winner: 'tie', reasonJa: '同合計・同色強さ・同最大札で引き分け' };
 }
 
 /**
@@ -203,22 +245,30 @@ export function roundPoints(val: number): number {
 }
 
 export interface PayoutCalculation {
+  readonly roleMultiplier: number;
+  readonly colorBonusPoints: number;
+  readonly colorBonusAwardedTo: Seat | null;
+  readonly swapPenaltyPoints: number;
+  readonly swapPenaltyAppliedTo: Seat | null;
   readonly playerPoints: number;
   readonly cpuPoints: number;
-  readonly swapPenaltyAppliedTo: Seat | null;
 }
 
 /**
  * ショーダウンの獲得ptを計算する
  * - 勝者の役倍率を勝負ptに適用し、小数を保持
+ * - 勝者が最強色（同率含む）のいずれかを含んでいれば倍率適用後に +1pt（最大1pt）
  * - 敗者がすり替え宣言していた場合は倍率適用後に +swapPenalty
- * - 引き分けは 0pt（または tiePayoutMode === 'half' で元の半分ずつ）、すり替えペナルティは加算しない
+ * - 引き分けは 0pt（または half）、色ボーナス・すり替えペナルティは加算しない
  */
 export function calculateShowdownPayout(params: {
   winner: Seat | 'tie';
   basePot: number;
+  playerCards: readonly [Card, Card, Card];
+  cpuCards: readonly [Card, Card, Card];
   playerHand: HandEvaluation;
   cpuHand: HandEvaluation;
+  colorStrength: ColorStrengthSummary;
   swapDeclared: Record<Seat, boolean>;
   swapPenalty: number;
   tiePayoutMode: TiePayoutMode;
@@ -226,40 +276,53 @@ export function calculateShowdownPayout(params: {
   const {
     winner,
     basePot,
+    playerCards,
+    cpuCards,
     playerHand,
     cpuHand,
+    colorStrength,
     swapDeclared,
     swapPenalty,
     tiePayoutMode,
   } = params;
 
   if (winner === 'tie') {
-    if (tiePayoutMode === 'half') {
-      const half = roundPoints(basePot / 2);
-      return {
-        playerPoints: half,
-        cpuPoints: half,
-        swapPenaltyAppliedTo: null,
-      };
-    }
-    return { playerPoints: 0, cpuPoints: 0, swapPenaltyAppliedTo: null };
+    const pts = tiePayoutMode === 'half' ? roundPoints(basePot / 2) : 0;
+    return {
+      roleMultiplier: 1,
+      colorBonusPoints: 0,
+      colorBonusAwardedTo: null,
+      swapPenaltyPoints: 0,
+      swapPenaltyAppliedTo: null,
+      playerPoints: pts,
+      cpuPoints: pts,
+    };
   }
 
   const loser: Seat = winner === 'player' ? 'cpu' : 'player';
   const winnerHand = winner === 'player' ? playerHand : cpuHand;
-  const penalty = swapDeclared[loser] ? swapPenalty : 0;
-  const total = roundPoints(basePot * winnerHand.multiplier + penalty);
+  const winnerCards = winner === 'player' ? playerCards : cpuCards;
+
+  const colorBonusPoints = hasStrongestColor(winnerCards, colorStrength) ? 1 : 0;
+  const swapPenaltyPoints = swapDeclared[loser] ? swapPenalty : 0;
+  const total = roundPoints(
+    basePot * winnerHand.multiplier + colorBonusPoints + swapPenaltyPoints,
+  );
 
   return {
+    roleMultiplier: winnerHand.multiplier,
+    colorBonusPoints,
+    colorBonusAwardedTo: colorBonusPoints > 0 ? winner : null,
+    swapPenaltyPoints,
+    swapPenaltyAppliedTo: swapPenaltyPoints > 0 ? loser : null,
     playerPoints: winner === 'player' ? total : 0,
     cpuPoints: winner === 'cpu' ? total : 0,
-    swapPenaltyAppliedTo: penalty > 0 ? loser : null,
   };
 }
 
 /**
  * フォールド決着の獲得ptを計算する
- * - 提示中の勝負ptを相手が獲得（役倍率なし）
+ * - 提示中の勝負ptを相手が獲得（役倍率なし・最強色ボーナスなし）
  * - フォールド側がすり替え宣言していた場合は +swapPenalty
  */
 export function calculateFoldPayout(params: {
@@ -270,12 +333,18 @@ export function calculateFoldPayout(params: {
 }): PayoutCalculation {
   const { foldedBy, basePot, swapDeclared, swapPenalty } = params;
   const winner: Seat = foldedBy === 'player' ? 'cpu' : 'player';
-  const penalty = swapDeclared[foldedBy] ? swapPenalty : 0;
-  const total = roundPoints(basePot + penalty);
+  const swapPenaltyPoints = swapDeclared[foldedBy] ? swapPenalty : 0;
+  const total = roundPoints(basePot + swapPenaltyPoints);
 
   return {
+    roleMultiplier: 1,
+    colorBonusPoints: 0,
+    colorBonusAwardedTo: null,
+    swapPenaltyPoints,
+    swapPenaltyAppliedTo: swapPenaltyPoints > 0 ? foldedBy : null,
     playerPoints: winner === 'player' ? total : 0,
     cpuPoints: winner === 'cpu' ? total : 0,
-    swapPenaltyAppliedTo: penalty > 0 ? foldedBy : null,
   };
 }
+
+export { calculateHandColorStrengthSum };

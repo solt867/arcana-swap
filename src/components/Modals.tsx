@@ -6,13 +6,13 @@ import {
   HAND_RANK_INFO,
   aggregateRecords,
   calculateRemainingCounts,
-  calculateTargetValue,
   exportRecordsToCsv,
   simulateCpuMatches,
   type AggregatedStats,
   type BattleLogEntry,
   type CpuDifficulty,
   type GameConfig,
+  type InitialPublicCount,
   type MatchRecord,
   type RoundBucketKey,
   type SeatObservation,
@@ -65,7 +65,7 @@ function downloadCsv(filename: string, csvText: string) {
 
 export const RulesModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   return (
-    <ModalFrame title="ルール・役一覧" onClose={onClose}>
+    <ModalFrame title="ルール・役一覧（30枚版）" onClose={onClose}>
       <div>
         <h3 className="section-title">役一覧（3枚で判定）</h3>
         <div className="table-scroll">
@@ -94,7 +94,9 @@ export const RulesModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                       <strong>{info.labelJa}</strong>
                     </td>
                     <td>
-                      {info.isAbsolute ? `絶対勝利 ×${info.multiplier}` : `×${info.multiplier}`}
+                      {info.isAbsolute
+                        ? `絶対勝利 ×${info.multiplier}`
+                        : `×${info.multiplier}`}
                     </td>
                     <td>{info.descriptionJa}</td>
                   </tr>
@@ -106,32 +108,62 @@ export const RulesModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       </div>
 
       <div>
-        <h3 className="section-title">基本ルール</h3>
-        <ul style={{ margin: 0, paddingLeft: 18 }}>
-          <li>カードは数字0〜9 × 5色（赤・青・緑・黄・白）の全50枚。毎ラウンド新規シャッフル。</li>
-          <li>各プレイヤーに5枚ずつ、どちらの手札にもない公開札10枚を配ります（公開札は除外情報のみ）。</li>
-          <li>5枚から3枚を左・中・右にセットし、<strong>右① → 中② → 左③</strong>の順で同時公開。残り2枚は秘密裏に保持。</li>
-          <li>全3ラウンドの合計pt勝負（2連勝でもR3を実施）。同点なら決着までサドンデス（設定値勝負・最低2pt）。</li>
+        <h3 className="section-title">30枚デッキと無色 0・8</h3>
+        <ul className="rule-list">
+          <li>
+            <strong>全30枚構成</strong>：赤・青・緑・黄の各1〜7（28枚）＋<strong>無色の0と8</strong>（各1枚）。
+          </li>
+          <li>
+            無色（0・8）は<strong>通常合計</strong>と<strong>連続ストレート</strong>（0-1-2、6-7-8を含む）には使えますが、フラッシュ・色の強さ・最強色ボーナスには寄与しません。スリーカードは1〜7で成立します。
+          </li>
         </ul>
       </div>
 
       <div>
-        <h3 className="section-title">ラウンド勝利条件と優先順位</h3>
-        <ul style={{ margin: 0, paddingLeft: 18 }}>
-          <li><strong>R1</strong>：3枚の合計が大きい方（同合計は最大札比較）。</li>
-          <li><strong>R2</strong>：設定値（公開10枚の合計÷3の四捨五入）に近い方（同差は設定値以下優先 → 最大札比較）。</li>
-          <li><strong>R3</strong>：R2終了時に負けている側が手札を見て「合計勝負／設定値勝負」を選択（同点ならランダム）。</li>
-          <li>絶対勝利同士はストレートフラッシュ＞スリーカード、同種は合計が大きい方。完全同点は両者0pt（設定で半分可）。</li>
+        <h3 className="section-title">段階的公開札と持ち越し・使用済み札</h3>
+        <ul className="rule-list">
+          <li>
+            <strong>段階的公開札</strong>：ラウンド開始時に共通公開札を既定5枚（設定で3/4/5枚）出し、右→中→左の同時公開ごとに共通山札から<strong>1枚追加</strong>されます（5→6→7→8枚）。
+          </li>
+          <li>
+            <strong>手札の温存と使用済み札</strong>：ラウンド終了時、セットした3枚は両者分とも試合内の<strong>使用済み札</strong>として除外（途中フォールドの未公開札も非公開のまま除外）。使わなかった<strong>控え2枚は次ラウンドへ持ち越し</strong>、3枚だけ補充します。
+          </li>
+          <li>
+            <strong>サドンデス</strong>：3ラウンド終了時に同点なら突入。使用済み札を山札へ戻してリセットし、控え2枚ずつは温存したまま設定値勝負（最低2pt）を行います。
+          </li>
         </ul>
       </div>
 
       <div>
-        <h3 className="section-title">ベットと「すり替えタイム」</h3>
-        <ul style={{ margin: 0, paddingLeft: 18 }}>
-          <li>勝負pt ＝ 公開済み枚数 ＋ 提示・成立レイズ累計（各+1）。R3以降は最低2pt保証。</li>
-          <li>1枚目公開→ベット → 2枚目公開→ベット → <strong>すり替えタイム</strong> → 最終ベット → 3枚目公開。</li>
-          <li>すり替え宣言は両者同時に決定・公開。宣言側は「左の伏せ札＋控え2枚」の3枚から1枚を秘密裏に伏せ直します（元の札を選ぶ<strong>フリ</strong>も可能）。</li>
-          <li><strong>すり替えコスト</strong>：宣言側が敗北またはフォールドした場合、勝者の獲得ptに倍率適用後 +1pt（引き分け時はなし）。</li>
+        <h3 className="section-title">色の強さ・最強色ボーナス・設定値</h3>
+        <ul className="rule-list">
+          <li>
+            <strong>色の強さ</strong>：現在の共通公開札に出ている各色の枚数＝その色の強さ（無色は常に0）。公開札が増える・公開交換されるたびにリアルタイム更新されます。
+          </li>
+          <li>
+            <strong>最強色ボーナス（+1pt）</strong>：ショーダウン時、最強色（同率含む）を1枚以上持つ勝者に<strong>役倍率適用後 +1pt</strong>（最大1点・フォールド勝ちでは加算なし）。
+          </li>
+          <li>
+            <strong>同点時の優先順位</strong>：通常合計勝負で同合計、設定値勝負で同距離かつ超過/非超過も同じ、または同種絶対役・同合計のときは、<strong>3枚の色の強さ合計が大きい方</strong>を優先（次に最大札比較、まだ同じなら引き分け）。
+          </li>
+          <li>
+            <strong>設定値（R2・設定値モード）</strong>：ラウンド開始時の初期公開札から <code>round(合計×3÷初期公開枚数)</code> で決定・固定され、後から増える公開札では変化しません。
+          </li>
+        </ul>
+      </div>
+
+      <div>
+        <h3 className="section-title">すり替え（控え交換・フリ・公開札交換）</h3>
+        <ul className="rule-list">
+          <li>
+            2枚目公開後のベット終了後、両者は秘密裏に「宣言する／しない」を確定し同時公開。宣言側が敗北・フォールドすると相手に<strong>倍率後 +1pt</strong>。
+          </li>
+          <li>
+            宣言者は左の伏せ札について①<strong>元の左札（フリ）</strong>、②<strong>控え2枚との秘密交換</strong>（相手には非公開・控え2枚維持）、③<strong>共通公開札1枚との公開交換</strong>（旧左を公開札へ置き、移動カードと色強さ変化を双方に公開）から選べます。
+          </li>
+          <li>
+            両者が宣言した場合はラウンド先手→後手の順で実行し、カード重複は発生しません。
+          </li>
         </ul>
       </div>
     </ModalFrame>
@@ -143,7 +175,7 @@ export const RemainingModal: React.FC<{
   onClose: () => void;
 }> = ({ obs, onClose }) => {
   const knownCards = useMemo(() => {
-    const list = [...obs.publicCards];
+    const list = [...obs.publicCards, ...obs.visibleUsedCards];
     if (obs.ownSlots) {
       list.push(...obs.ownSlots, ...obs.ownReserve);
     } else {
@@ -156,55 +188,80 @@ export const RemainingModal: React.FC<{
   }, [obs]);
 
   const counts = useMemo(() => calculateRemainingCounts(knownCards), [knownCards]);
-  const pubSum = useMemo(
-    () => obs.publicCards.reduce((a, c) => a + c.number, 0),
-    [obs.publicCards],
-  );
-  const targetVal = useMemo(
-    () => calculateTargetValue(obs.publicCards),
-    [obs.publicCards],
-  );
 
   return (
-    <ModalFrame title="公開札10枚 ＆ 残り枚数カウンタ" onClose={onClose}>
-      <div>
-        <h3 className="section-title">
-          公開札10枚（合計 {pubSum} ／ 設定値 {targetVal}）
-        </h3>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'center' }}>
-          {obs.publicCards.map((card) => (
-            <ArcanaCard key={card.id} card={card} size="sm" />
-          ))}
-        </div>
-      </div>
+    <ModalFrame title="残り札・公開札・使用済み札（全30枚）" onClose={onClose}>
+      <p className="hint-text">
+        共通公開札（{obs.publicCards.length}枚）・自分の手札（5枚）・相手の公開済み札・観測可能な使用済み札（{obs.visibleUsedCards.length}枚）を除いた未確認札の残り枚数です。
+        {obs.hiddenUsedCardCount > 0 && (
+          <>
+            {' '}
+            ※この中に相手が途中フォールドで非公開除外した使用済み札（<strong>{obs.hiddenUsedCardCount}枚</strong>）が含まれます。
+          </>
+        )}
+      </p>
 
       <div>
         <h3 className="section-title">
-          色別の残り枚数（未確認計 {counts.totalRemaining}枚 ※相手伏せ札・控え含む）
+          色別の残り枚数（未確認 計{counts.totalRemaining}枚 ／ 共通山札 {obs.drawPileCount}枚）
         </h3>
-        <div className="counts-grid">
+        <div className="color-count-row">
           {CARD_COLORS.map((color) => (
-            <div key={color} className="count-chip">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <ColorEmblem color={color} />
-                {COLOR_LABELS_JA[color]}
-              </span>
-              <span>{counts.byColor[color]}枚</span>
+            <div key={color} className={`count-chip chip-${color}`}>
+              <ColorEmblem color={color} className="chip-emblem" />
+              <span>{COLOR_LABELS_JA[color]}</span>
+              <strong>{counts.byColor[color]}</strong>
             </div>
           ))}
         </div>
       </div>
 
       <div>
-        <h3 className="section-title">数字別の残り枚数（0〜9）</h3>
-        <div className="counts-grid">
-          {CARD_NUMBERS.map((num) => (
-            <div key={num} className="count-chip">
-              <span>数字 {num}</span>
-              <span>{counts.byNumber[num]} / 5</span>
+        <h3 className="section-title">数字別の残り枚数（0・8は各1枚、1〜7は各4枚）</h3>
+        <div className="count-grid">
+          {CARD_NUMBERS.map((n) => (
+            <div key={n} className="count-cell">
+              <div className="count-cell-label">{n}</div>
+              <div className="count-cell-value">{counts.byNumber[n]}</div>
             </div>
           ))}
         </div>
+      </div>
+
+      <div>
+        <h3 className="section-title">
+          現在の共通公開札（{obs.publicCards.length}枚
+          {obs.target !== null ? ` ／ 初期設定値 ${obs.target}` : ''}）
+        </h3>
+        <div className="public-modal-grid">
+          {obs.publicCards.map((c) => (
+            <ArcanaCard
+              key={c.id}
+              card={c}
+              size="sm"
+              isNew={c.id === obs.lastAddedPublicCardId}
+            />
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <h3 className="section-title">
+          使用済み札（公開済み＋自分の過去使用：{obs.visibleUsedCards.length}枚
+          {obs.hiddenUsedCardCount > 0 ? ` ／ 相手非公開 ${obs.hiddenUsedCardCount}枚` : ''}）
+        </h3>
+        {obs.visibleUsedCards.length === 0 && obs.hiddenUsedCardCount === 0 ? (
+          <p className="hint-text">まだ使用済み札はありません（R1終了後に記録されます）。</p>
+        ) : (
+          <div className="public-modal-grid">
+            {obs.visibleUsedCards.map((c) => (
+              <ArcanaCard key={c.id} card={c} size="sm" />
+            ))}
+            {Array.from({ length: obs.hiddenUsedCardCount }).map((_, idx) => (
+              <ArcanaCard key={`hidden-used-${idx}`} card={null} size="sm" />
+            ))}
+          </div>
+        )}
       </div>
     </ModalFrame>
   );
@@ -216,10 +273,14 @@ export const LogModal: React.FC<{
 }> = ({ logs, onClose }) => {
   return (
     <ModalFrame title="対戦ログ" onClose={onClose}>
+      <p className="hint-text">
+        公開情報のみ記録されます（相手の伏せ札・控え2枚・控え交換/フリの区別は記録しません）。
+      </p>
       <div className="log-list">
         {[...logs].reverse().map((entry) => (
-          <div key={entry.id} className={`log-item log-${entry.kind}`}>
-            <strong>[R{entry.round}]</strong> {entry.text}
+          <div key={entry.id} className={`log-item kind-${entry.kind}`}>
+            <span className="log-round">R{entry.round}</span>
+            <span>{entry.text}</span>
           </div>
         ))}
       </div>
@@ -229,22 +290,33 @@ export const LogModal: React.FC<{
 
 export const SettingsModal: React.FC<{
   config: GameConfig;
-  onApply: (next: GameConfig) => void;
+  seedInput: string;
+  onApply: (next: Partial<GameConfig>, seed: string) => void;
   onClose: () => void;
-}> = ({ config, onApply, onClose }) => {
-  const [draft, setDraft] = useState<GameConfig>({ ...config });
+}> = ({ config, seedInput, onApply, onClose }) => {
+  const [cpuDifficulty, setCpuDifficulty] = useState<CpuDifficulty>(
+    config.cpuDifficulty,
+  );
+  const [initialPublicCount, setInitialPublicCount] = useState<InitialPublicCount>(
+    config.initialPublicCount,
+  );
+  const [maxRaises, setMaxRaises] = useState(config.maxRaisesPerStage);
+  const [swapPenalty, setSwapPenalty] = useState(config.swapPenalty);
+  const [tiePayoutMode, setTiePayoutMode] = useState<TiePayoutMode>(
+    config.tiePayoutMode,
+  );
+  const [enableR3LowSum, setEnableR3LowSum] = useState(config.enableR3LowSumMode);
+  const [seed, setSeed] = useState(seedInput);
 
   return (
-    <ModalFrame title="対戦設定・実験オプション" onClose={onClose}>
+    <ModalFrame title="設定（新しい試合に反映）" onClose={onClose}>
       <div className="form-grid">
-        <label className="form-field">
-          CPU難易度
+        <label className="form-row">
+          <span>CPU難易度</span>
           <select
-            className="form-select"
-            value={draft.cpuDifficulty}
-            onChange={(e) =>
-              setDraft({ ...draft, cpuDifficulty: e.target.value as CpuDifficulty })
-            }
+            className="select-input"
+            value={cpuDifficulty}
+            onChange={(e) => setCpuDifficulty(e.target.value as CpuDifficulty)}
           >
             <option value="easy">よわい</option>
             <option value="normal">ふつう</option>
@@ -252,173 +324,177 @@ export const SettingsModal: React.FC<{
           </select>
         </label>
 
-        <label className="form-field">
-          乱数シード（空欄で自動生成）
-          <input
-            className="form-input"
-            type="text"
-            placeholder="例: test-seed-01"
-            value={draft.seed}
-            onChange={(e) => setDraft({ ...draft, seed: e.target.value })}
-          />
-        </label>
-
-        <label className="form-field">
-          各段階の最大レイズ回数（両者合計）
-          <input
-            className="form-input"
-            type="number"
-            min={1}
-            max={6}
-            value={draft.maxRaisesPerStage}
-            onChange={(e) =>
-              setDraft({
-                ...draft,
-                maxRaisesPerStage: Math.max(1, Number(e.target.value) || 2),
-              })
-            }
-          />
-        </label>
-
-        <label className="form-field">
-          すり替え宣言 敗北/フォールド時コスト (+pt)
-          <input
-            className="form-input"
-            type="number"
-            min={0}
-            max={5}
-            step={0.5}
-            value={draft.swapPenalty}
-            onChange={(e) =>
-              setDraft({
-                ...draft,
-                swapPenalty: Math.max(0, Number(e.target.value) || 0),
-              })
-            }
-          />
-        </label>
-
-        <label className="form-field">
-          完全同点時の配点方式
+        <label className="form-row">
+          <span>初期共通公開札（実験用）</span>
           <select
-            className="form-select"
-            value={draft.tiePayoutMode}
+            className="select-input"
+            value={initialPublicCount}
             onChange={(e) =>
-              setDraft({ ...draft, tiePayoutMode: e.target.value as TiePayoutMode })
+              setInitialPublicCount(Number(e.target.value) as InitialPublicCount)
             }
+          >
+            <option value={5}>5枚（既定：5→6→7→8）</option>
+            <option value={4}>4枚（実験：4→5→6→7）</option>
+            <option value={3}>3枚（実験：3→4→5→6）</option>
+          </select>
+        </label>
+
+        <label className="form-row">
+          <span>各段階の最大レイズ回数</span>
+          <select
+            className="select-input"
+            value={maxRaises}
+            onChange={(e) => setMaxRaises(Number(e.target.value))}
+          >
+            <option value={1}>1回</option>
+            <option value={2}>2回（標準）</option>
+            <option value={3}>3回</option>
+          </select>
+        </label>
+
+        <label className="form-row">
+          <span>すり替え敗北ペナルティ</span>
+          <select
+            className="select-input"
+            value={swapPenalty}
+            onChange={(e) => setSwapPenalty(Number(e.target.value))}
+          >
+            <option value={0}>なし（0pt）</option>
+            <option value={1}>+1pt（標準）</option>
+            <option value={2}>+2pt</option>
+          </select>
+        </label>
+
+        <label className="form-row">
+          <span>完全同点時の配点</span>
+          <select
+            className="select-input"
+            value={tiePayoutMode}
+            onChange={(e) => setTiePayoutMode(e.target.value as TiePayoutMode)}
           >
             <option value="zero">両者 0pt（標準）</option>
-            <option value="half">元の勝負ptの半分ずつ（実験）</option>
+            <option value="half">元ptの半分ずつ（実験用）</option>
           </select>
         </label>
 
-        <label className="form-field">
-          R3「合計が小さい方」モード（実験用）
-          <select
-            className="form-select"
-            value={draft.enableR3LowSumMode ? 'on' : 'off'}
-            onChange={(e) =>
-              setDraft({ ...draft, enableR3LowSumMode: e.target.value === 'on' })
-            }
-          >
-            <option value="off">OFF（初期版2モード）</option>
-            <option value="on">ON（3モードに拡張）</option>
-          </select>
+        <label className="form-row">
+          <span>R3「合計が小さい方」モード</span>
+          <input
+            type="checkbox"
+            checked={enableR3LowSum}
+            onChange={(e) => setEnableR3LowSum(e.target.checked)}
+          />
+        </label>
+
+        <label className="form-row">
+          <span>乱数シード（空欄で自動）</span>
+          <input
+            type="text"
+            className="text-input"
+            placeholder="例: test-seed-1"
+            value={seed}
+            onChange={(e) => setSeed(e.target.value)}
+          />
         </label>
       </div>
 
-      <div className="btn-row" style={{ marginTop: 8 }}>
+      <div className="btn-row">
         <button
           type="button"
-          className="action-btn btn-gold"
+          className="action-btn btn-primary"
           onClick={() => {
-            onApply(draft);
+            onApply(
+              {
+                cpuDifficulty,
+                initialPublicCount,
+                maxRaisesPerStage: maxRaises,
+                swapPenalty,
+                tiePayoutMode,
+                enableR3LowSumMode: enableR3LowSum,
+              },
+              seed.trim(),
+            );
             onClose();
           }}
         >
-          この設定で新規対局を開始
+          この設定で新規対戦を開始
         </button>
       </div>
     </ModalFrame>
   );
 };
 
-function StatsBreakdownTable({
+function pct(v: number): string {
+  return `${(v * 100).toFixed(1)}%`;
+}
+
+function StatsSummaryTable({
   stats,
-  seatALabel,
-  seatBLabel,
+  seatLabels,
 }: {
   stats: AggregatedStats;
-  seatALabel: string;
-  seatBLabel: string;
+  seatLabels: [string, string];
 }) {
-  const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
-  const buckets: RoundBucketKey[] = ['R1', 'R2', 'R3', 'SD', 'ALL'];
-
+  const keys: RoundBucketKey[] = ['R1', 'R2', 'R3', 'SD', 'ALL'];
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <div className="counts-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))' }}>
-        <div className="count-chip">
-          <span>総試合数</span>
-          <span>{stats.totalMatches}戦</span>
+    <>
+      <div className="stats-summary-cards">
+        <div className="stat-box">
+          <div className="stat-box-label">試合数</div>
+          <div className="stat-box-val">{stats.totalMatches}</div>
         </div>
-        <div className="count-chip">
-          <span>{seatALabel} 勝率</span>
-          <span>{pct(stats.playerWinRate)}</span>
+        <div className="stat-box">
+          <div className="stat-box-label">{seatLabels[0]}勝率</div>
+          <div className="stat-box-val">{pct(stats.playerWinRate)}</div>
         </div>
-        <div className="count-chip">
-          <span>平均pt</span>
-          <span>
+        <div className="stat-box">
+          <div className="stat-box-label">平均スコア</div>
+          <div className="stat-box-val">
             {stats.avgPlayerScore.toFixed(1)} - {stats.avgCpuScore.toFixed(1)}
-          </span>
+          </div>
         </div>
-        <div className="count-chip">
-          <span>サドンデス率</span>
-          <span>{pct(stats.suddenDeathRate)}</span>
-        </div>
-        <div className="count-chip">
-          <span>平均レイズ/R</span>
-          <span>{stats.avgRaisesPerRound.toFixed(2)}</span>
+        <div className="stat-box">
+          <div className="stat-box-label">サドンデス率</div>
+          <div className="stat-box-val">{pct(stats.suddenDeathRate)}</div>
         </div>
       </div>
 
-      {(
-        [
-          ['player', seatALabel],
-          ['cpu', seatBLabel],
-        ] as const
-      ).map(([seat, label]) => (
+      {(['player', 'cpu'] as const).map((seat, idx) => (
         <div key={seat}>
-          <h4 className="section-title">{label} ラウンド別集計</h4>
+          <h4 className="section-title">{seatLabels[idx]} ラウンド別集計</h4>
           <div className="table-scroll">
             <table className="data-table">
               <thead>
                 <tr>
                   <th>R</th>
-                  <th>回数</th>
-                  <th>勝数</th>
+                  <th>勝/数</th>
                   <th>平均pt</th>
-                  <th>宣言率(宣言/機会)</th>
-                  <th>実交換率</th>
+                  <th>宣言率</th>
+                  <th>控え交換</th>
+                  <th>公開交換</th>
                   <th>フリ率</th>
-                  <th>直後フォールド率</th>
+                  <th>直後Fold</th>
+                  <th>色ボーナス</th>
                 </tr>
               </thead>
               <tbody>
-                {buckets.map((k) => {
+                {keys.map((k) => {
                   const b = stats.bySeatAndRound[seat][k];
                   return (
                     <tr key={k}>
-                      <td><strong>{k}</strong></td>
-                      <td>{b.roundsPlayed}</td>
-                      <td>{b.wins}</td>
-                      <td>{b.avgPoints.toFixed(2)}</td>
                       <td>
-                        {pct(b.swapDeclareRate)} ({b.swapDeclarations}/{b.swapOpportunities})
+                        <strong>{k}</strong>
                       </td>
-                      <td>{pct(b.actualSwapRate)}</td>
+                      <td>
+                        {b.wins}/{b.roundsPlayed}
+                      </td>
+                      <td>{b.avgPoints.toFixed(2)}</td>
+                      <td>{pct(b.swapDeclareRate)}</td>
+                      <td>{pct(b.reserveSwapRate)}</td>
+                      <td>{pct(b.publicSwapRate)}</td>
                       <td>{pct(b.fakeSwapRate)}</td>
                       <td>{pct(b.postSwapFoldRate)}</td>
+                      <td>{pct(b.colorBonusRate)}</td>
                     </tr>
                   );
                 })}
@@ -427,166 +503,139 @@ function StatsBreakdownTable({
           </div>
         </div>
       ))}
-    </div>
+    </>
   );
 }
 
 export const StatsModal: React.FC<{
   records: readonly MatchRecord[];
+  config: GameConfig;
   onClearRecords: () => void;
   onClose: () => void;
-}> = ({ records, onClearRecords, onClose }) => {
+}> = ({ records, config, onClearRecords, onClose }) => {
   const [tab, setTab] = useState<'playtest' | 'sim'>('playtest');
-  const [simCount, setSimCount] = useState(1000);
-  const [simDiffA, setSimDiffA] = useState<CpuDifficulty>('normal');
-  const [simDiffB, setSimDiffB] = useState<CpuDifficulty>('normal');
-  const [simSeed, setSimSeed] = useState('sim-2026-v1');
   const [simReport, setSimReport] = useState<SimulationReport | null>(null);
+  const [simSeed, setSimSeed] = useState('sim30-2026-v2');
+  const [simRunning, setSimRunning] = useState(false);
 
   const playtestStats = useMemo(() => aggregateRecords(records), [records]);
 
-  const runSim = () => {
-    const report = simulateCpuMatches({
-      count: simCount,
-      baseSeed: simSeed || 'sim-default',
-      playerDifficulty: simDiffA,
-      cpuDifficulty: simDiffB,
-    });
-    setSimReport(report);
+  const runSimulation = () => {
+    setSimRunning(true);
+    setTimeout(() => {
+      const report = simulateCpuMatches({
+        count: 1000,
+        baseSeed: simSeed.trim() || 'sim30-2026-v2',
+        playerDifficulty: config.cpuDifficulty,
+        cpuDifficulty: config.cpuDifficulty,
+        configOverrides: {
+          initialPublicCount: config.initialPublicCount,
+          maxRaisesPerStage: config.maxRaisesPerStage,
+          swapPenalty: config.swapPenalty,
+          tiePayoutMode: config.tiePayoutMode,
+          enableR3LowSumMode: config.enableR3LowSumMode,
+        },
+      });
+      setSimReport(report);
+      setSimRunning(false);
+    }, 20);
   };
 
   return (
-    <ModalFrame title="試遊記録 ＆ CPU1000戦シミュレータ" onClose={onClose}>
+    <ModalFrame title="試遊記録・1000戦シミュレーション（30枚版）" onClose={onClose}>
       <div className="tab-row">
         <button
           type="button"
-          className={`tab-btn ${tab === 'playtest' ? 'tab-btn-active' : ''}`}
+          className={`tab-btn ${tab === 'playtest' ? 'active' : ''}`}
           onClick={() => setTab('playtest')}
         >
-          試遊記録 ({records.length}戦)
+          試遊記録（{records.length}戦）
         </button>
         <button
           type="button"
-          className={`tab-btn ${tab === 'sim' ? 'tab-btn-active' : ''}`}
+          className={`tab-btn ${tab === 'sim' ? 'active' : ''}`}
           onClick={() => setTab('sim')}
         >
-          CPU同士シミュレータ
+          CPU同士 1000戦検証
         </button>
       </div>
 
       {tab === 'playtest' ? (
         records.length === 0 ? (
-          <p style={{ color: 'var(--text-muted)' }}>
-            まだ完了した対戦記録がありません。1試合終えると自動でローカル保存され、ここに集計とCSV出力が表示されます。
+          <p className="hint-text">
+            まだ対戦終了済みの試遊記録がありません。1試合完了すると自動でローカル保存されます。
           </p>
         ) : (
           <>
-            <StatsBreakdownTable
-              stats={playtestStats}
-              seatALabel="あなた"
-              seatBLabel="CPU"
-            />
+            <StatsSummaryTable stats={playtestStats} seatLabels={['あなた', 'CPU']} />
             <div className="btn-row">
               <button
                 type="button"
-                className="action-btn btn-gold"
+                className="action-btn btn-primary"
                 onClick={() =>
                   downloadCsv(
-                    `playtest-records-${records.length}.csv`,
+                    'arcana-swap-30card-playtest.csv',
                     exportRecordsToCsv(records),
                   )
                 }
               >
-                CSVをダウンロード
+                試遊記録をCSV出力
               </button>
               <button
                 type="button"
-                className="action-btn btn-fold"
+                className="action-btn btn-danger"
                 onClick={onClearRecords}
               >
-                記録をクリア
+                記録を消去
               </button>
             </div>
           </>
         )
       ) : (
         <>
-          <div className="form-grid">
-            <label className="form-field">
-              対戦数
-              <select
-                className="form-select"
-                value={simCount}
-                onChange={(e) => setSimCount(Number(e.target.value))}
-              >
-                <option value={100}>100戦</option>
-                <option value={500}>500戦</option>
-                <option value={1000}>1000戦</option>
-              </select>
-            </label>
-            <label className="form-field">
-              CPU-A（先攻側）難易度
-              <select
-                className="form-select"
-                value={simDiffA}
-                onChange={(e) => setSimDiffA(e.target.value as CpuDifficulty)}
-              >
-                <option value="easy">よわい</option>
-                <option value="normal">ふつう</option>
-                <option value="hard">つよい</option>
-              </select>
-            </label>
-            <label className="form-field">
-              CPU-B（後攻側）難易度
-              <select
-                className="form-select"
-                value={simDiffB}
-                onChange={(e) => setSimDiffB(e.target.value as CpuDifficulty)}
-              >
-                <option value="easy">よわい</option>
-                <option value="normal">ふつう</option>
-                <option value="hard">つよい</option>
-              </select>
-            </label>
-            <label className="form-field">
-              シード値
-              <input
-                className="form-input"
-                value={simSeed}
-                onChange={(e) => setSimSeed(e.target.value)}
-              />
-            </label>
+          <div className="form-row">
+            <span>シード（初期公開札 {config.initialPublicCount}枚）</span>
+            <input
+              type="text"
+              className="text-input"
+              value={simSeed}
+              onChange={(e) => setSimSeed(e.target.value)}
+            />
           </div>
-
           <div className="btn-row">
-            <button type="button" className="action-btn btn-gold" onClick={runSim}>
-              {simCount}戦シミュレーション実行
+            <button
+              type="button"
+              className="action-btn btn-primary"
+              disabled={simRunning}
+              onClick={runSimulation}
+            >
+              {simRunning ? '1000戦シミュレーション実行中…' : 'CPU同士 1000戦を実行'}
             </button>
             {simReport && (
               <button
                 type="button"
-                className="action-btn btn-secondary"
+                className="action-btn btn-neutral"
                 onClick={() =>
                   downloadCsv(
-                    `cpu-sim-${simReport.options.count}-${simReport.options.baseSeed}.csv`,
+                    `arcana-swap-30card-sim-${simReport.options.baseSeed}.csv`,
                     exportRecordsToCsv(simReport.records),
                   )
                 }
               >
-                結果をCSV出力
+                1000戦結果をCSV出力
               </button>
             )}
           </div>
-
           {simReport && (
             <>
-              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                完了時間: {simReport.elapsedMs}ms（シード: {simReport.options.baseSeed}）
-              </div>
-              <StatsBreakdownTable
+              <p className="hint-text">
+                完了時間：{simReport.elapsedMs}ms ／ 1ラウンド平均レイズ：
+                {simReport.stats.avgRaisesPerRound.toFixed(2)}回（総ラウンド：
+                {simReport.stats.totalRounds}）
+              </p>
+              <StatsSummaryTable
                 stats={simReport.stats}
-                seatALabel={`CPU-A(${simDiffA})`}
-                seatBLabel={`CPU-B(${simDiffB})`}
+                seatLabels={['CPU-A（先手側）', 'CPU-B（後手側）']}
               />
             </>
           )}

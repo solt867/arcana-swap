@@ -11,6 +11,7 @@ export interface MatchRecord {
   readonly seed: string;
   readonly finishedAt: string;
   readonly cpuDifficulty: CpuDifficulty;
+  readonly initialPublicCount: number;
   readonly winner: Seat;
   readonly playerScore: number;
   readonly cpuScore: number;
@@ -26,11 +27,17 @@ export interface SeatRoundStats {
   readonly swapDeclarations: number;
   readonly swapDeclareRate: number;
   readonly actualSwaps: number;
+  readonly reserveSwaps: number;
+  readonly publicSwaps: number;
   readonly fakeSwaps: number;
   readonly actualSwapRate: number;
+  readonly reserveSwapRate: number;
+  readonly publicSwapRate: number;
   readonly fakeSwapRate: number;
   readonly postSwapFolds: number;
   readonly postSwapFoldRate: number;
+  readonly colorBonusWins: number;
+  readonly colorBonusRate: number;
   readonly roleCounts: Record<HandRank, number>;
 }
 
@@ -50,7 +57,7 @@ export interface AggregatedStats {
   readonly bySeatAndRound: Record<Seat, Record<RoundBucketKey, SeatRoundStats>>;
 }
 
-const STORAGE_KEY = 'bluff_swap_poker_match_records_v1';
+const STORAGE_KEY = 'bluff_swap_poker_match_records_v2';
 
 export function matchStateToRecord(state: MatchState): MatchRecord {
   if (!state.winner) {
@@ -61,6 +68,7 @@ export function matchStateToRecord(state: MatchState): MatchRecord {
     seed: state.seed,
     finishedAt: state.finishedAt ?? new Date().toISOString(),
     cpuDifficulty: state.config.cpuDifficulty,
+    initialPublicCount: state.config.initialPublicCount,
     winner: state.winner,
     playerScore: state.scores.player,
     cpuScore: state.scores.cpu,
@@ -104,17 +112,7 @@ export function clearMatchRecords(): void {
   }
 }
 
-function createEmptyBucket(): {
-  roundsPlayed: number;
-  wins: number;
-  totalPoints: number;
-  swapOpportunities: number;
-  swapDeclarations: number;
-  actualSwaps: number;
-  fakeSwaps: number;
-  postSwapFolds: number;
-  roleCounts: Record<HandRank, number>;
-} {
+function createEmptyBucket() {
   return {
     roundsPlayed: 0,
     wins: 0,
@@ -122,15 +120,18 @@ function createEmptyBucket(): {
     swapOpportunities: 0,
     swapDeclarations: 0,
     actualSwaps: 0,
+    reserveSwaps: 0,
+    publicSwaps: 0,
     fakeSwaps: 0,
     postSwapFolds: 0,
+    colorBonusWins: 0,
     roleCounts: {
       straight_flush: 0,
       three_of_a_kind: 0,
       flush: 0,
       straight: 0,
       none: 0,
-    },
+    } as Record<HandRank, number>,
   };
 }
 
@@ -145,13 +146,21 @@ function finalizeBucket(b: ReturnType<typeof createEmptyBucket>): SeatRoundStats
     swapDeclareRate:
       b.swapOpportunities > 0 ? b.swapDeclarations / b.swapOpportunities : 0,
     actualSwaps: b.actualSwaps,
+    reserveSwaps: b.reserveSwaps,
+    publicSwaps: b.publicSwaps,
     fakeSwaps: b.fakeSwaps,
     actualSwapRate:
       b.swapDeclarations > 0 ? b.actualSwaps / b.swapDeclarations : 0,
+    reserveSwapRate:
+      b.swapDeclarations > 0 ? b.reserveSwaps / b.swapDeclarations : 0,
+    publicSwapRate:
+      b.swapDeclarations > 0 ? b.publicSwaps / b.swapDeclarations : 0,
     fakeSwapRate: b.swapDeclarations > 0 ? b.fakeSwaps / b.swapDeclarations : 0,
     postSwapFolds: b.postSwapFolds,
     postSwapFoldRate:
       b.swapOpportunities > 0 ? b.postSwapFolds / b.swapOpportunities : 0,
+    colorBonusWins: b.colorBonusWins,
+    colorBonusRate: b.wins > 0 ? b.colorBonusWins / b.wins : 0,
     roleCounts: { ...b.roleCounts },
   };
 }
@@ -211,18 +220,30 @@ export function aggregateRecords(
         const pts = seat === 'player' ? r.playerPoints : r.cpuPoints;
         const hand = seat === 'player' ? r.playerHand : r.cpuHand;
         const declared = r.swapDeclared[seat];
+        const kind = r.swapKind?.[seat] ?? 'none';
         const actual = r.actualSwapped[seat];
         const postFold = r.postSwapFoldBy === seat;
+        const gotColorBonus = r.colorBonusAwardedTo === seat;
 
         for (const t of targets) {
           t.roundsPlayed += 1;
           if (r.winner === seat) t.wins += 1;
           t.totalPoints += pts;
+          if (gotColorBonus) t.colorBonusWins += 1;
           if (r.swapReached) t.swapOpportunities += 1;
           if (declared) {
             t.swapDeclarations += 1;
-            if (actual === true) t.actualSwaps += 1;
-            else if (actual === false) t.fakeSwaps += 1;
+            if (kind === 'public') {
+              t.publicSwaps += 1;
+              t.actualSwaps += 1;
+            } else if (kind === 'reserve') {
+              t.reserveSwaps += 1;
+              t.actualSwaps += 1;
+            } else if (kind === 'fake' || actual === false) {
+              t.fakeSwaps += 1;
+            } else if (actual === true) {
+              t.actualSwaps += 1;
+            }
           }
           if (postFold) t.postSwapFolds += 1;
           if (hand) {
@@ -269,7 +290,7 @@ function escapeCsvCell(val: string | number | boolean | null | undefined): strin
 }
 
 /**
- * 試遊記録をUTF-8 CSV文字列に変換する
+ * 試遊記録をUTF-8 CSV文字列に変換する（30枚版・色ボーナス・公開交換対応）
  */
 export function exportRecordsToCsv(records: readonly MatchRecord[]): string {
   const headers = [
@@ -277,6 +298,7 @@ export function exportRecordsToCsv(records: readonly MatchRecord[]): string {
     'seed',
     'finished_at',
     'cpu_difficulty',
+    'initial_public_count',
     'match_winner',
     'match_player_score',
     'match_cpu_score',
@@ -284,10 +306,17 @@ export function exportRecordsToCsv(records: readonly MatchRecord[]): string {
     'is_sudden_death',
     'mode',
     'target',
+    'final_public_count',
     'round_winner',
     'ended_by_fold',
     'folded_by',
     'base_pot',
+    'role_multiplier',
+    'color_bonus_points',
+    'color_bonus_awarded_to',
+    'strongest_colors',
+    'swap_penalty_points',
+    'swap_penalty_applied_to',
     'player_points',
     'cpu_points',
     'player_rank',
@@ -295,11 +324,12 @@ export function exportRecordsToCsv(records: readonly MatchRecord[]): string {
     'total_raises',
     'swap_reached',
     'player_swap_declared',
+    'player_swap_kind',
     'player_actual_swapped',
     'cpu_swap_declared',
+    'cpu_swap_kind',
     'cpu_actual_swapped',
     'post_swap_fold_by',
-    'swap_penalty_applied_to',
   ];
 
   const rows: string[] = [headers.join(',')];
@@ -311,6 +341,7 @@ export function exportRecordsToCsv(records: readonly MatchRecord[]): string {
         m.seed,
         m.finishedAt,
         m.cpuDifficulty,
+        r.initialPublicCount,
         m.winner,
         m.playerScore,
         m.cpuScore,
@@ -318,10 +349,17 @@ export function exportRecordsToCsv(records: readonly MatchRecord[]): string {
         r.isSuddenDeath,
         r.mode,
         r.target,
+        r.finalPublicCount,
         r.winner,
         r.endedByFold,
         r.foldedBy,
         r.basePot,
+        r.roleMultiplier,
+        r.colorBonusPoints,
+        r.colorBonusAwardedTo,
+        r.strongestColorsAtShowdown.join('|'),
+        r.swapPenaltyPoints,
+        r.swapPenaltyAppliedTo,
         r.playerPoints,
         r.cpuPoints,
         r.playerHand?.rank ?? '',
@@ -329,11 +367,12 @@ export function exportRecordsToCsv(records: readonly MatchRecord[]): string {
         r.totalRaises,
         r.swapReached,
         r.swapDeclared.player,
+        r.swapKind.player,
         r.actualSwapped.player,
         r.swapDeclared.cpu,
+        r.swapKind.cpu,
         r.actualSwapped.cpu,
         r.postSwapFoldBy,
-        r.swapPenaltyAppliedTo,
       ];
       rows.push(cells.map(escapeCsvCell).join(','));
     }

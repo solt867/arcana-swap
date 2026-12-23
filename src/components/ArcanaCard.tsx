@@ -37,11 +37,12 @@ export function ColorEmblem({
           <path d="M12 2 14.9 9.1 22 12l-7.1 2.9L12 22l-2.9-7.1L2 12l7.1-2.9L12 2Z" />
         </svg>
       );
-    case 'white':
-      // 月/光の紋章
+    case 'colorless':
+      // 無色の紋章（空環）
       return (
-        <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M12 2.4 19.6 12 12 21.6 4.4 12 12 2.4Zm0 4.2L7.8 12 12 17.4 16.2 12 12 6.6Z" />
+        <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
+          <circle cx="12" cy="12" r="7.5" />
+          <polygon points="12,7 16,12 12,17 8,12" fill="currentColor" stroke="none" opacity="0.7" />
         </svg>
       );
   }
@@ -53,6 +54,9 @@ export interface ArcanaCardProps {
   size?: 'md' | 'sm';
   orderBadge?: string;
   selected?: boolean;
+  isNew?: boolean;
+  isStrongest?: boolean;
+  isCarried?: boolean;
   animation?: 'none' | 'reveal' | 'swap';
   onClick?: () => void;
 }
@@ -62,6 +66,9 @@ export const ArcanaCard: React.FC<ArcanaCardProps> = ({
   size = 'md',
   orderBadge,
   selected = false,
+  isNew = false,
+  isStrongest = false,
+  isCarried = false,
   animation = 'none',
   onClick,
 }) => {
@@ -104,30 +111,40 @@ export const ArcanaCard: React.FC<ArcanaCardProps> = ({
 
   const interactiveClass = onClick ? 'arcana-card-interactive' : '';
   const selectedClass = selected ? 'arcana-card-selected' : '';
+  const newClass = isNew ? 'arcana-card-new' : '';
+  const strongestClass = isStrongest ? 'arcana-card-strongest' : '';
   const colorJa = COLOR_LABELS_JA[card.color];
 
   const content = (
     <>
       <div className="arcana-card-inner-frame" />
       {orderBadge && <span className="arcana-order-pill">{orderBadge}</span>}
+      {isNew && <span className="arcana-new-pill">NEW</span>}
+      {isCarried && !orderBadge && <span className="arcana-carry-pill">持越</span>}
       <div className="arcana-corner">
         <ColorEmblem color={card.color} />
-        {!orderBadge && <span className="arcana-color-tag">{colorJa}</span>}
+        {!orderBadge && !isNew && !isCarried && (
+          <span className="arcana-color-tag">{colorJa}</span>
+        )}
       </div>
       <div className="arcana-number">{card.number}</div>
       <div className="arcana-corner arcana-corner-bottom">
-        {orderBadge && <span className="arcana-color-tag">{colorJa}</span>}
+        {(orderBadge || isNew || isCarried) && (
+          <span className="arcana-color-tag">{colorJa}</span>
+        )}
         <ColorEmblem color={card.color} />
       </div>
     </>
   );
+
+  const cls = `arcana-card card-${card.color} ${sizeClass} ${interactiveClass} ${selectedClass} ${newClass} ${strongestClass} ${animClass}`;
 
   if (onClick) {
     return (
       <button
         type="button"
         onClick={onClick}
-        className={`arcana-card card-${card.color} ${sizeClass} ${interactiveClass} ${selectedClass} ${animClass}`}
+        className={cls}
         aria-label={`${colorJa}の${card.number}`}
       >
         {content}
@@ -136,11 +153,7 @@ export const ArcanaCard: React.FC<ArcanaCardProps> = ({
   }
 
   return (
-    <div
-      className={`arcana-card card-${card.color} ${sizeClass} ${selectedClass} ${animClass}`}
-      role="img"
-      aria-label={`${colorJa}の${card.number}`}
-    >
+    <div className={cls} role="img" aria-label={`${colorJa}の${card.number}`}>
       {content}
     </div>
   );

@@ -1,6 +1,9 @@
 import {
+  COLOR_LABELS_JA,
+  calculateColorStrength,
+  calculateHandColorStrengthSum,
   calculateTargetValue,
-  dealRound,
+  dealRoundWithCarryover,
   formatCardJa,
 } from './deck';
 import {
@@ -22,13 +25,16 @@ import {
   type GameConfig,
   type MatchState,
   type PlayerRoundData,
+  type PublicSwapEvent,
   type RoundMode,
   type RoundResult,
   type RoundState,
   type SanitizedRoundResult,
   type Seat,
   type SeatObservation,
+  type SwapKind,
   type SwapState,
+  type UsedCardRecord,
 } from './types';
 
 export function otherSeat(seat: Seat): Seat {
@@ -88,8 +94,12 @@ function createInitialSwapState(): SwapState {
     reached: false,
     declarations: { player: null, cpu: null },
     declarationsRevealed: false,
+    executeOrder: [],
+    currentExecutor: null,
     executed: { player: false, cpu: false },
+    swapKind: { player: 'none', cpu: 'none' },
     actualSwapped: { player: null, cpu: null },
+    publicSwapEvents: [],
   };
 }
 
@@ -117,34 +127,62 @@ function appendLog(
   return [...logs, { id: nextId, round, text, kind }];
 }
 
-function buildRoundState(
-  matchSeed: string,
-  round: number,
-  scores: Record<Seat, number>,
-): { roundState: RoundState; initialLogs: Array<{ text: string; kind: BattleLogEntry['kind'] }> } {
-  const rng = createRng(matchSeed).fork(`round-${round}`);
-  const deal = dealRound(rng);
-  const isSuddenDeath = round >= 4;
+function drawOnePublicCard(round: RoundState): {
+  drawn: Card;
+  publicCards: Card[];
+  drawPile: Card[];
+} {
+  if (round.drawPile.length === 0) {
+    throw new Error(`Draw pile exhausted in round ${round.round}`);
+  }
+  const [drawn, ...rest] = round.drawPile;
+  return {
+    drawn,
+    publicCards: [...round.publicCards, drawn],
+    drawPile: rest,
+  };
+}
 
+function buildRoundState(params: {
+  matchSeed: string;
+  round: number;
+  scores: Record<Seat, number>;
+  config: GameConfig;
+  usedCards: readonly UsedCardRecord[];
+  carriedOverReserve: Record<Seat, readonly Card[]>;
+}): {
+  roundState: RoundState;
+  initialLogs: Array<{ text: string; kind: BattleLogEntry['kind'] }>;
+} {
+  const { matchSeed, round, scores, config, usedCards, carriedOverReserve } = params;
+  const rng = createRng(matchSeed).fork(`round-${round}`);
+  const deal = dealRoundWithCarryover({
+    rng,
+    usedCards: usedCards.map((u) => u.card),
+    playerCarry: carriedOverReserve.player,
+    cpuCarry: carriedOverReserve.cpu,
+    initialPublicCount: config.initialPublicCount,
+  });
+
+  const isSuddenDeath = round >= 4;
   let mode: RoundMode | null = null;
   let modeChooser: Seat | null = null;
   let target: number | null = null;
   let phase: RoundState['phase'] = 'set_cards';
   const initialLogs: Array<{ text: string; kind: BattleLogEntry['kind'] }> = [];
-
   const rLabel = roundLabelJa(round, isSuddenDeath);
 
   if (round === 1) {
     mode = 'high_sum';
     initialLogs.push({
-      text: `${rLabel}開始：${modeLabelJa(mode)}。手札5枚から3枚をセットしてください。`,
+      text: `${rLabel}開始：${modeLabelJa(mode)}（30枚デッキ・初期公開${deal.publicCards.length}枚）。控え2枚は次Rへ持ち越し、使用した3枚は試合中除外されます。`,
       kind: 'system',
     });
   } else if (round === 2) {
     mode = 'target';
     target = calculateTargetValue(deal.publicCards);
     initialLogs.push({
-      text: `${rLabel}開始：${modeLabelJa(mode)}（設定値 ${target}）。手札から3枚をセットしてください。`,
+      text: `${rLabel}開始：${modeLabelJa(mode)}（設定値 ${target} 固定）。控え2枚を持ち越し、3枚補充しました（使用済み${usedCards.length}枚除外）。`,
       kind: 'system',
     });
   } else if (round === 3) {
@@ -157,20 +195,23 @@ function buildRoundState(
       modeChooser = rng.fork('r3-chooser').nextInt(2) === 0 ? 'player' : 'cpu';
     }
     initialLogs.push({
-      text: `${rLabel}開始：${seatLabelJa(modeChooser)}が勝利条件を選択します（最低勝負pt 2）。`,
+      text: `${rLabel}開始：${seatLabelJa(modeChooser)}が勝利条件を選択します（使用済み${usedCards.length}枚除外・最低勝負pt 2）。`,
       kind: 'system',
     });
   } else {
-    // Sudden Death
     mode = 'target';
     target = calculateTargetValue(deal.publicCards);
     initialLogs.push({
-      text: `${rLabel}突入：${modeLabelJa(mode)}（設定値 ${target}・最低勝負pt 2）。決着するまで続行！`,
+      text: `${rLabel}突入：使用済み札をリセットし控え2枚を持ち越して再配札！${modeLabelJa(mode)}（設定値 ${target}・最低勝負pt 2）。`,
       kind: 'system',
     });
   }
 
-  const makeSeatData = (hand: readonly Card[]): PlayerRoundData => ({
+  const makeSeatData = (
+    hand: readonly Card[],
+    carried: readonly Card[],
+  ): PlayerRoundData => ({
+    carriedOver: carried,
     dealtHand: hand,
     slots: null,
     reserve: [],
@@ -182,14 +223,17 @@ function buildRoundState(
     mode,
     modeChooser,
     target,
+    initialPublicCount: deal.publicCards.length,
     phase,
     publicCards: deal.publicCards,
+    lastAddedPublicCardId: null,
+    drawPile: deal.drawPile,
     revealedSlots: [false, false, false],
     revealedCount: 0,
     totalRaises: 0,
     seats: {
-      player: makeSeatData(deal.playerHand),
-      cpu: makeSeatData(deal.cpuHand),
+      player: makeSeatData(deal.playerHand, carriedOverReserve.player),
+      cpu: makeSeatData(deal.cpuHand, carriedOverReserve.cpu),
     },
     betting: null,
     actionHistory: [],
@@ -209,8 +253,17 @@ export function createMatch(configOverrides?: Partial<GameConfig>): MatchState {
   const resolvedSeed = rng.seed;
   const config: GameConfig = { ...merged, seed: resolvedSeed };
   const scores: Record<Seat, number> = { player: 0, cpu: 0 };
+  const emptyCarry: Record<Seat, readonly Card[]> = { player: [], cpu: [] };
 
-  const { roundState, initialLogs } = buildRoundState(resolvedSeed, 1, scores);
+  const { roundState, initialLogs } = buildRoundState({
+    matchSeed: resolvedSeed,
+    round: 1,
+    scores,
+    config,
+    usedCards: [],
+    carriedOverReserve: emptyCarry,
+  });
+
   let logs: BattleLogEntry[] = [];
   for (const item of initialLogs) {
     logs = appendLog(logs, 1, item.text, item.kind);
@@ -221,6 +274,8 @@ export function createMatch(configOverrides?: Partial<GameConfig>): MatchState {
     seed: resolvedSeed,
     config,
     scores,
+    usedCards: [],
+    carriedOverReserve: emptyCarry,
     currentRound: roundState,
     completedRounds: [],
     logs,
@@ -231,7 +286,7 @@ export function createMatch(configOverrides?: Partial<GameConfig>): MatchState {
 }
 
 /**
- * R3のモード選択を確定する
+ * R3のモード選択を確定する（設定値は初期公開札のみで計算・固定）
  */
 export function chooseRoundMode(
   state: MatchState,
@@ -252,7 +307,7 @@ export function chooseRoundMode(
 
   const target =
     mode === 'target' ? calculateTargetValue(round.publicCards) : null;
-  const targetSuffix = target !== null ? `（設定値 ${target}）` : '';
+  const targetSuffix = target !== null ? `（設定値 ${target} 固定）` : '';
 
   const logs = appendLog(
     state.logs,
@@ -321,16 +376,20 @@ export function setSeatCards(
   };
   let logs = state.logs;
 
-  // 両者セット完了したら1枚目（右）を同時公開して bet_1 へ
+  // 両者セット完了したら1枚目（右）を同時公開＋共通山札から1枚を公開札へ追加
   if (nextSeats.player.slots !== null && nextSeats.cpu.slots !== null) {
     const pRight = nextSeats.player.slots[2];
     const cRight = nextSeats.cpu.slots[2];
+    const { drawn, publicCards, drawPile } = drawOnePublicCard(nextRound);
     const betting = createBettingState(round.round, 'bet_1');
     const pot = computePot(round.round, 1, 0, state.config);
 
     nextRound = {
       ...nextRound,
       phase: 'bet_1',
+      publicCards,
+      lastAddedPublicCardId: drawn.id,
+      drawPile,
       revealedSlots: [false, false, true],
       revealedCount: 1,
       betting,
@@ -339,7 +398,7 @@ export function setSeatCards(
     logs = appendLog(
       logs,
       round.round,
-      `1枚目（右）同時公開：あなた ${formatCardJa(pRight)} ／ CPU ${formatCardJa(cRight)}（勝負pt ${pot}・先手：${seatLabelJa(betting.firstActor)}）`,
+      `1枚目（右）公開：あなた ${formatCardJa(pRight)} ／ CPU ${formatCardJa(cRight)} ｜ 新公開札 ${formatCardJa(drawn)}（計${publicCards.length}枚・勝負pt ${pot}）`,
       'reveal',
     );
   }
@@ -394,6 +453,29 @@ function finalizeRound(
     cpu: roundPoints(state.scores.cpu + result.cpuPoints),
   };
 
+  // 使用済み札の記録（両者の最終セット3枚＝計6枚。途中フォールドの未公開札も非公開フラグ付きで除外）
+  const newUsed: UsedCardRecord[] = [...state.usedCards];
+  for (const seat of ['player', 'cpu'] as const) {
+    const slots = round.seats[seat].slots;
+    if (slots) {
+      for (let i = 0; i < 3; i++) {
+        const knownPublicLeft = i === 0 && round.swap.swapKind[seat] === 'public';
+        newUsed.push({
+          card: slots[i],
+          round: round.round,
+          owner: seat,
+          wasRevealed: round.revealedSlots[i] || knownPublicLeft,
+        });
+      }
+    }
+  }
+
+  // 控え2枚ずつを次ラウンドへ持ち越し
+  const nextCarried: Record<Seat, readonly Card[]> = {
+    player: [...round.seats.player.reserve],
+    cpu: [...round.seats.cpu.reserve],
+  };
+
   const completedRounds = [...state.completedRounds, result];
   const isMatchOver =
     round.round >= 3 && nextScores.player !== nextScores.cpu;
@@ -415,7 +497,7 @@ function finalizeRound(
     nextLogs = appendLog(
       nextLogs,
       round.round,
-      `合計 ${nextScores.player}pt で同点！サドンデス（設定値勝負）へ突入します。`,
+      `合計 ${nextScores.player}pt で同点！サドンデス（使用済み札リセット・控え2枚持ち越し・設定値勝負）へ突入します。`,
       'system',
     );
   }
@@ -423,6 +505,8 @@ function finalizeRound(
   return {
     ...state,
     scores: nextScores,
+    usedCards: newUsed,
+    carriedOverReserve: nextCarried,
     currentRound: {
       ...round,
       phase: isMatchOver ? 'match_end' : 'round_end',
@@ -448,8 +532,13 @@ function resolveShowdown(
     throw new Error('Cannot resolve showdown without slots and mode');
   }
 
+  // 3枚目公開と同時に共通山札から1枚を公開札へ追加（7→8枚目）
+  const { drawn, publicCards, drawPile } = drawOnePublicCard(roundBeforeReveal);
   const revealedRound: RoundState = {
     ...roundBeforeReveal,
+    publicCards,
+    lastAddedPublicCardId: drawn.id,
+    drawPile,
     revealedSlots: [true, true, true],
     revealedCount: 3,
   };
@@ -463,20 +552,31 @@ function resolveShowdown(
     state.config,
   );
 
-  let logs = appendLog(
+  const colorStrength = calculateColorStrength(publicCards);
+  const strongestJa =
+    colorStrength.strongestColors.length > 0
+      ? colorStrength.strongestColors.map((c) => COLOR_LABELS_JA[c]).join('・')
+      : 'なし';
+
+  const logs = appendLog(
     logsBeforeReveal,
     revealedRound.round,
-    `3枚目（左）同時公開：あなた ${formatCardJa(pLeft)} ／ CPU ${formatCardJa(cLeft)}（最終勝負pt ${basePot}）`,
+    `3枚目（左）公開：あなた ${formatCardJa(pLeft)} ／ CPU ${formatCardJa(cLeft)} ｜ 新公開札 ${formatCardJa(drawn)}（計${publicCards.length}枚・最強色：${strongestJa}）`,
     'reveal',
   );
 
   const playerHand = evaluateHand(pSlots);
   const cpuHand = evaluateHand(cSlots);
+  const playerColorSum = calculateHandColorStrengthSum(pSlots, colorStrength);
+  const cpuColorSum = calculateHandColorStrengthSum(cSlots, colorStrength);
+
   const comparison = compareShowdownHands(
     playerHand,
     cpuHand,
     mode,
     revealedRound.target,
+    playerColorSum,
+    cpuColorSum,
   );
 
   const swapDeclared: Record<Seat, boolean> = {
@@ -487,17 +587,15 @@ function resolveShowdown(
   const payout = calculateShowdownPayout({
     winner: comparison.winner,
     basePot,
+    playerCards: pSlots,
+    cpuCards: cSlots,
     playerHand,
     cpuHand,
+    colorStrength,
     swapDeclared,
     swapPenalty: state.config.swapPenalty,
     tiePayoutMode: state.config.tiePayoutMode,
   });
-
-  const penaltyNote =
-    payout.swapPenaltyAppliedTo !== null
-      ? `（すり替え失敗ペナルティ+${state.config.swapPenalty}pt）`
-      : '';
 
   let summaryJa: string;
   if (comparison.winner === 'tie') {
@@ -510,11 +608,19 @@ function resolveShowdown(
     const winPts =
       comparison.winner === 'player' ? payout.playerPoints : payout.cpuPoints;
     const winHand = comparison.winner === 'player' ? playerHand : cpuHand;
-    const multNote =
+    const parts: string[] = [];
+    parts.push(
       winHand.multiplier > 1
-        ? `・${winHand.labelJa}×${winHand.multiplier}`
-        : '';
-    summaryJa = `${seatLabelJa(comparison.winner)}の勝利！ +${winPts}pt（${comparison.reasonJa}${multNote}${penaltyNote}）`;
+        ? `${basePot}pt×${winHand.multiplier}(${winHand.labelJa})`
+        : `${basePot}pt`,
+    );
+    if (payout.colorBonusPoints > 0) {
+      parts.push(`+${payout.colorBonusPoints}pt(最強色:${strongestJa})`);
+    }
+    if (payout.swapPenaltyPoints > 0) {
+      parts.push(`+${payout.swapPenaltyPoints}pt(すり替えコスト)`);
+    }
+    summaryJa = `${seatLabelJa(comparison.winner)}の勝利！ +${winPts}pt（${comparison.reasonJa}｜内訳: ${parts.join(' ')}）`;
   }
 
   const result: RoundResult = {
@@ -522,20 +628,31 @@ function resolveShowdown(
     isSuddenDeath: revealedRound.isSuddenDeath,
     mode,
     target: revealedRound.target,
+    initialPublicCount: revealedRound.initialPublicCount,
+    finalPublicCount: publicCards.length,
     winner: comparison.winner,
     endedByFold: false,
     foldedBy: null,
     basePot,
+    roleMultiplier: payout.roleMultiplier,
+    colorBonusPoints: payout.colorBonusPoints,
+    colorBonusAwardedTo: payout.colorBonusAwardedTo,
+    strongestColorsAtShowdown: colorStrength.strongestColors,
+    swapPenaltyPoints: payout.swapPenaltyPoints,
+    swapPenaltyAppliedTo: payout.swapPenaltyAppliedTo,
     playerPoints: payout.playerPoints,
     cpuPoints: payout.cpuPoints,
     playerHand,
     cpuHand,
+    playerColorStrengthSum: playerColorSum,
+    cpuColorStrengthSum: cpuColorSum,
     totalRaises: revealedRound.totalRaises,
     swapReached: revealedRound.swap.reached,
     swapDeclared,
+    swapKind: { ...revealedRound.swap.swapKind },
     actualSwapped: { ...revealedRound.swap.actualSwapped },
+    publicSwapEvents: [...revealedRound.swap.publicSwapEvents],
     postSwapFoldBy: null,
-    swapPenaltyAppliedTo: payout.swapPenaltyAppliedTo,
     summaryJa,
   };
 
@@ -567,7 +684,7 @@ export function applyBetAction(
   let raiseBy = betting.raiseBy;
   let checkedBy = [...betting.checkedBy];
   let stageComplete = false;
-  let currentTurn = opp;
+  const currentTurn = opp;
 
   if (action === 'check') {
     checkedBy.push(seat);
@@ -628,7 +745,7 @@ export function applyBetAction(
     },
   };
 
-  // フォールド決着
+  // フォールド決着（最強色ボーナスなし・役倍率なし）
   if (action === 'fold') {
     const swapDeclared: Record<Seat, boolean> = {
       player: round.swap.declarations.player === true,
@@ -643,8 +760,8 @@ export function applyBetAction(
     const winner = opp;
     const winPts = winner === 'player' ? payout.playerPoints : payout.cpuPoints;
     const penaltyNote =
-      payout.swapPenaltyAppliedTo !== null
-        ? `（すり替え宣言ペナルティ+${state.config.swapPenalty}pt）`
+      payout.swapPenaltyPoints > 0
+        ? `＋${payout.swapPenaltyPoints}pt(すり替えコスト)`
         : '';
 
     const result: RoundResult = {
@@ -652,21 +769,32 @@ export function applyBetAction(
       isSuddenDeath: round.isSuddenDeath,
       mode: round.mode!,
       target: round.target,
+      initialPublicCount: round.initialPublicCount,
+      finalPublicCount: round.publicCards.length,
       winner,
       endedByFold: true,
       foldedBy: seat,
       basePot: potAfter,
+      roleMultiplier: 1,
+      colorBonusPoints: 0,
+      colorBonusAwardedTo: null,
+      strongestColorsAtShowdown: [],
+      swapPenaltyPoints: payout.swapPenaltyPoints,
+      swapPenaltyAppliedTo: payout.swapPenaltyAppliedTo,
       playerPoints: payout.playerPoints,
       cpuPoints: payout.cpuPoints,
       playerHand: null,
       cpuHand: null,
+      playerColorStrengthSum: null,
+      cpuColorStrengthSum: null,
       totalRaises,
       swapReached: round.swap.reached,
       swapDeclared,
+      swapKind: { ...round.swap.swapKind },
       actualSwapped: { ...round.swap.actualSwapped },
+      publicSwapEvents: [...round.swap.publicSwapEvents],
       postSwapFoldBy: betting.stage === 'bet_3' ? seat : null,
-      swapPenaltyAppliedTo: payout.swapPenaltyAppliedTo,
-      summaryJa: `${seatLabelJa(seat)}がフォールド。${seatLabelJa(winner)}が +${winPts}pt 獲得（倍率なし${penaltyNote}）`,
+      summaryJa: `${seatLabelJa(seat)}がフォールド。${seatLabelJa(winner)}が +${winPts}pt 獲得（${potAfter}pt${penaltyNote}・倍率/色ボーナスなし）`,
     };
 
     return finalizeRound(state, updatedRound, result, logs);
@@ -685,12 +813,13 @@ export function applyBetAction(
   if (betting.stage === 'bet_1') {
     const pCenter = round.seats.player.slots![1];
     const cCenter = round.seats.cpu.slots![1];
+    const { drawn, publicCards, drawPile } = drawOnePublicCard(updatedRound);
     const nextBetting = createBettingState(round.round, 'bet_2');
     const nextPot = computePot(round.round, 2, totalRaises, state.config);
     logs = appendLog(
       logs,
       round.round,
-      `2枚目（中）同時公開：あなた ${formatCardJa(pCenter)} ／ CPU ${formatCardJa(cCenter)}（勝負pt ${nextPot}・先手：${seatLabelJa(nextBetting.firstActor)}）`,
+      `2枚目（中）公開：あなた ${formatCardJa(pCenter)} ／ CPU ${formatCardJa(cCenter)} ｜ 新公開札 ${formatCardJa(drawn)}（計${publicCards.length}枚・勝負pt ${nextPot}）`,
       'reveal',
     );
     return {
@@ -698,6 +827,9 @@ export function applyBetAction(
       currentRound: {
         ...updatedRound,
         phase: 'bet_2',
+        publicCards,
+        lastAddedPublicCardId: drawn.id,
+        drawPile,
         revealedSlots: [false, true, true],
         revealedCount: 2,
         betting: nextBetting,
@@ -710,7 +842,7 @@ export function applyBetAction(
     logs = appendLog(
       logs,
       round.round,
-      'すり替えタイム：左の伏せ札をすり替える宣言をするか同時に選択します。',
+      'すり替えタイム：左の伏せ札をすり替える宣言をするか同時に選択します（控え2枚・フリ・共通公開札との交換が可能）。',
       'swap',
     );
     return {
@@ -728,12 +860,12 @@ export function applyBetAction(
     };
   }
 
-  // bet_3 完了 → 3枚目公開・ショーダウン
+  // bet_3 完了 → 3枚目公開＋新公開札1枚追加・ショーダウン
   return resolveShowdown(state, updatedRound, logs);
 }
 
 /**
- * すり替え宣言を提出する（両者確定後に同時公開）
+ * すり替え宣言を提出する（両者確定後に同時公開。両者宣言時はラウンド先手→後手の順で実行）
  */
 export function submitSwapDeclaration(
   state: MatchState,
@@ -753,7 +885,6 @@ export function submitSwapDeclaration(
     [seat]: declareSwap,
   };
 
-  // 片方のみ提出済みなら公開せず待機
   if (nextDeclarations.player === null || nextDeclarations.cpu === null) {
     return {
       ...state,
@@ -767,7 +898,6 @@ export function submitSwapDeclaration(
     };
   }
 
-  // 両者確定 → 同時公開
   const pDec = nextDeclarations.player;
   const cDec = nextDeclarations.cpu;
   const pText = pDec ? '宣言する' : '宣言しない';
@@ -780,7 +910,6 @@ export function submitSwapDeclaration(
     'swap',
   );
 
-  // 両者とも宣言しなかった場合は即座に最終ベットへ
   if (!pDec && !cDec) {
     const nextBetting = createBettingState(round.round, 'bet_3');
     logs = appendLog(
@@ -799,13 +928,23 @@ export function submitSwapDeclaration(
           ...round.swap,
           declarations: nextDeclarations,
           declarationsRevealed: true,
+          executeOrder: [],
+          currentExecutor: null,
           executed: { player: true, cpu: true },
+          swapKind: { player: 'none', cpu: 'none' },
           actualSwapped: { player: null, cpu: null },
         },
       },
       logs,
     };
   }
+
+  // 両者宣言時はラウンド先手(bet_1の先手) → 後手の順で実行し、公開札交換の競合・重複を防ぐ
+  const roundFirst = getFirstActor(round.round, 'bet_1');
+  const roundSecond = otherSeat(roundFirst);
+  const executeOrder: Seat[] = [roundFirst, roundSecond].filter(
+    (s) => nextDeclarations[s] === true,
+  );
 
   return {
     ...state,
@@ -816,9 +955,15 @@ export function submitSwapDeclaration(
         ...round.swap,
         declarations: nextDeclarations,
         declarationsRevealed: true,
+        executeOrder,
+        currentExecutor: executeOrder[0],
         executed: {
           player: !pDec,
           cpu: !cDec,
+        },
+        swapKind: {
+          player: 'none',
+          cpu: 'none',
         },
         actualSwapped: {
           player: null,
@@ -831,8 +976,10 @@ export function submitSwapDeclaration(
 }
 
 /**
- * すり替え宣言者が [左の伏せ札, 控え1, 控え2] の3枚から1枚を秘密裏に選んで伏せ直す
- * 元の左札を選んだ場合は「フリ（actualSwapped = false）」となる
+ * すり替え宣言者が次のいずれかから1枚を選んで左の伏せ札にする：
+ * 1. 元の左札（フリ / fake：非公開）
+ * 2. 自分の控え2枚のうち1枚（控え交換 / reserve：非公開、控えは2枚維持）
+ * 3. 共通公開札のうち1枚（公開札交換 / public：旧左札が公開札に置かれ、双方に交換の事実とカードが公開される）
  */
 export function executeSwapChoice(
   state: MatchState,
@@ -849,6 +996,11 @@ export function executeSwapChoice(
   if (round.swap.executed[seat]) {
     throw new Error(`Seat ${seat} already executed swap`);
   }
+  if (round.swap.currentExecutor !== seat) {
+    throw new Error(
+      `It is ${round.swap.currentExecutor}'s turn to execute swap, not ${seat}`,
+    );
+  }
 
   const seatData = round.seats[seat];
   if (!seatData.slots) {
@@ -856,20 +1008,62 @@ export function executeSwapChoice(
   }
 
   const oldLeft = seatData.slots[0];
-  const candidates: Card[] = [oldLeft, ...seatData.reserve];
-  const chosen = candidates.find((c) => c.id === chosenCardId);
-  if (!chosen) {
-    throw new Error(`Card ${chosenCardId} is not a valid swap candidate`);
-  }
+  let newLeft: Card;
+  let newReserve: Card[] = [...seatData.reserve];
+  let newPublicCards: Card[] = [...round.publicCards];
+  let lastAddedPublicCardId = round.lastAddedPublicCardId;
+  let kind: SwapKind;
+  let didActuallySwap: boolean;
+  const nextPublicSwapEvents: PublicSwapEvent[] = [...round.swap.publicSwapEvents];
+  let logs = state.logs;
 
-  const newReserve = candidates.filter((c) => c.id !== chosenCardId);
-  const didActuallySwap = chosen.id !== oldLeft.id;
+  if (chosenCardId === oldLeft.id) {
+    // 1. フリ（元の左札を維持）
+    newLeft = oldLeft;
+    kind = 'fake';
+    didActuallySwap = false;
+  } else if (seatData.reserve.some((c) => c.id === chosenCardId)) {
+    // 2. 控えとの秘密交換
+    const chosen = seatData.reserve.find((c) => c.id === chosenCardId)!;
+    newLeft = chosen;
+    newReserve = seatData.reserve.map((c) => (c.id === chosenCardId ? oldLeft : c));
+    kind = 'reserve';
+    didActuallySwap = true;
+  } else {
+    // 3. 共通公開札との公開交換
+    const pubIdx = round.publicCards.findIndex((c) => c.id === chosenCardId);
+    if (pubIdx === -1) {
+      throw new Error(`Card ${chosenCardId} is not a valid swap candidate`);
+    }
+    const taken = round.publicCards[pubIdx];
+    newLeft = taken;
+    newPublicCards[pubIdx] = oldLeft;
+    lastAddedPublicCardId = oldLeft.id;
+    kind = 'public';
+    didActuallySwap = true;
+    nextPublicSwapEvents.push({
+      actor: seat,
+      takenCard: taken,
+      placedCard: oldLeft,
+    });
+    const nextStrength = calculateColorStrength(newPublicCards);
+    const strongestJa =
+      nextStrength.strongestColors.length > 0
+        ? nextStrength.strongestColors.map((c) => COLOR_LABELS_JA[c]).join('・')
+        : 'なし';
+    logs = appendLog(
+      logs,
+      round.round,
+      `${seatLabelJa(seat)}が公開札とすり替え：${formatCardJa(taken)} を取り、${formatCardJa(oldLeft)} を公開札へ配置（最強色：${strongestJa}）`,
+      'swap',
+    );
+  }
 
   const nextSeats: Record<Seat, PlayerRoundData> = {
     ...round.seats,
     [seat]: {
       ...seatData,
-      slots: [chosen, seatData.slots[1], seatData.slots[2]] as const,
+      slots: [newLeft, seatData.slots[1], seatData.slots[2]] as const,
       reserve: newReserve,
     },
   };
@@ -878,25 +1072,29 @@ export function executeSwapChoice(
     ...round.swap.executed,
     [seat]: true,
   };
-
+  const nextSwapKind: Record<Seat, SwapKind> = {
+    ...round.swap.swapKind,
+    [seat]: kind,
+  };
   const nextActualSwapped: Record<Seat, boolean | null> = {
     ...round.swap.actualSwapped,
     [seat]: didActuallySwap,
   };
 
-  const bothDone = nextExecuted.player && nextExecuted.cpu;
+  const nextExecutor =
+    round.swap.executeOrder.find((s) => !nextExecuted[s]) ?? null;
+  const allDone = nextExecutor === null;
 
-  let logs = state.logs;
   let nextPhase: RoundState['phase'] = 'swap_execute';
   let nextBetting: BettingState | null = null;
 
-  if (bothDone) {
+  if (allDone) {
     nextPhase = 'bet_3';
     nextBetting = createBettingState(round.round, 'bet_3');
     logs = appendLog(
       logs,
       round.round,
-      `すり替え完了（交換の有無は非公開）。最終ベット開始（先手：${seatLabelJa(nextBetting.firstActor)}）`,
+      `すり替えフェーズ完了。最終ベット開始（先手：${seatLabelJa(nextBetting.firstActor)}）`,
       'swap',
     );
   }
@@ -906,12 +1104,17 @@ export function executeSwapChoice(
     currentRound: {
       ...round,
       phase: nextPhase,
+      publicCards: newPublicCards,
+      lastAddedPublicCardId,
       seats: nextSeats,
       betting: nextBetting,
       swap: {
         ...round.swap,
+        currentExecutor: nextExecutor,
         executed: nextExecuted,
+        swapKind: nextSwapKind,
         actualSwapped: nextActualSwapped,
+        publicSwapEvents: nextPublicSwapEvents,
       },
     },
     logs,
@@ -919,7 +1122,8 @@ export function executeSwapChoice(
 }
 
 /**
- * ラウンド終了後に次ラウンド（R2, R3, またはサドンデス）へ進む
+ * ラウンド終了後に次ラウンド（R2, R3, またはサドンデス）へ進む。
+ * サドンデス（R4以降）は使用済み札を山札へ戻してリセットし、控え2枚ずつは温存する。
  */
 export function advanceToNextRound(state: MatchState): MatchState {
   if (state.currentRound.phase !== 'round_end') {
@@ -929,11 +1133,19 @@ export function advanceToNextRound(state: MatchState): MatchState {
   }
 
   const nextRoundNumber = state.currentRound.round + 1;
-  const { roundState, initialLogs } = buildRoundState(
-    state.seed,
-    nextRoundNumber,
-    state.scores,
-  );
+  const isNextSuddenDeath = nextRoundNumber >= 4;
+  const effectiveUsedCards: readonly UsedCardRecord[] = isNextSuddenDeath
+    ? []
+    : state.usedCards;
+
+  const { roundState, initialLogs } = buildRoundState({
+    matchSeed: state.seed,
+    round: nextRoundNumber,
+    scores: state.scores,
+    config: state.config,
+    usedCards: effectiveUsedCards,
+    carriedOverReserve: state.carriedOverReserve,
+  });
 
   let logs = state.logs;
   for (const item of initialLogs) {
@@ -942,6 +1154,7 @@ export function advanceToNextRound(state: MatchState): MatchState {
 
   return {
     ...state,
+    usedCards: effectiveUsedCards,
     currentRound: roundState,
     logs,
   };
@@ -949,7 +1162,7 @@ export function advanceToNextRound(state: MatchState): MatchState {
 
 /**
  * 指定シート（player または cpu）から観測可能な情報だけを抽出した安全なビューを生成する。
- * 相手の未公開札・相手の控え2枚・相手の実交換有無は一切含まれない。
+ * 相手の未公開札・相手の控え2枚・相手の控え交換/フリの区別・相手の非公開使用済み札は一切含まれない。
  */
 export function createSeatObservation(
   state: MatchState,
@@ -973,6 +1186,18 @@ export function createSeatObservation(
     state.config,
   );
 
+  const colorStrength = calculateColorStrength(round.publicCards);
+
+  const visibleUsedCards: Card[] = [];
+  let hiddenUsedCardCount = 0;
+  for (const u of state.usedCards) {
+    if (u.wasRevealed || u.owner === seat) {
+      visibleUsedCards.push(u.card);
+    } else {
+      hiddenUsedCardCount += 1;
+    }
+  }
+
   const sanitizedResult: SanitizedRoundResult | null = round.result
     ? {
         round: round.result.round,
@@ -983,13 +1208,25 @@ export function createSeatObservation(
         endedByFold: round.result.endedByFold,
         foldedBy: round.result.foldedBy,
         basePot: round.result.basePot,
+        roleMultiplier: round.result.roleMultiplier,
+        colorBonusPoints: round.result.colorBonusPoints,
+        colorBonusAwardedTo: round.result.colorBonusAwardedTo,
+        strongestColorsAtShowdown: round.result.strongestColorsAtShowdown,
+        swapPenaltyPoints: round.result.swapPenaltyPoints,
+        swapPenaltyAppliedTo: round.result.swapPenaltyAppliedTo,
         playerPoints: round.result.playerPoints,
         cpuPoints: round.result.cpuPoints,
         playerHand: round.result.endedByFold ? null : round.result.playerHand,
         cpuHand: round.result.endedByFold ? null : round.result.cpuHand,
+        playerColorStrengthSum: round.result.endedByFold
+          ? null
+          : round.result.playerColorStrengthSum,
+        cpuColorStrengthSum: round.result.endedByFold
+          ? null
+          : round.result.cpuColorStrengthSum,
         totalRaises: round.result.totalRaises,
         swapDeclared: { ...round.result.swapDeclared },
-        swapPenaltyAppliedTo: round.result.swapPenaltyAppliedTo,
+        publicSwapEvents: [...round.result.publicSwapEvents],
         summaryJa: round.result.summaryJa,
       }
     : null;
@@ -1001,10 +1238,17 @@ export function createSeatObservation(
     mode: round.mode,
     modeChooser: round.modeChooser,
     target: round.target,
+    initialPublicCount: round.initialPublicCount,
     phase: round.phase,
     scores: { ...state.scores },
     config: { ...state.config },
     publicCards: round.publicCards,
+    lastAddedPublicCardId: round.lastAddedPublicCardId,
+    drawPileCount: round.drawPile.length,
+    colorStrength,
+    visibleUsedCards,
+    hiddenUsedCardCount,
+    ownCarriedOver: ownData.carriedOver,
     ownDealtHand: ownData.dealtHand,
     ownSlots: ownData.slots,
     ownReserve: ownData.reserve,
@@ -1021,8 +1265,10 @@ export function createSeatObservation(
       ? round.swap.declarations[opp]
       : null,
     swapDeclarationsRevealed: round.swap.declarationsRevealed,
+    swapExecuteTurn: round.swap.currentExecutor,
     ownSwapExecuted: round.swap.executed[seat],
     opponentSwapExecuted: round.swap.executed[opp],
+    publicSwapEvents: round.swap.publicSwapEvents,
     roundResult: sanitizedResult,
   };
 }

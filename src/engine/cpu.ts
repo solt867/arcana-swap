@@ -1,10 +1,17 @@
-import { calculateTargetValue, getUnknownCards } from './deck';
+import {
+  calculateColorStrength,
+  calculateHandColorStrengthSum,
+  calculateTargetValue,
+  getUnknownCards,
+  hasStrongestColor,
+} from './deck';
 import { compareShowdownHands, evaluateHand } from './hand';
 import { getAvailableModesForR3 } from './game';
 import type { SeededRng } from './rng';
 import type {
   BetActionType,
   Card,
+  ColorStrengthSummary,
   CpuDifficulty,
   HandEvaluation,
   RoundMode,
@@ -24,36 +31,42 @@ function combinations3(cards: readonly Card[]): Array<[Card, Card, Card]> {
 }
 
 /**
- * 3枚の手札の静的スコアを評価（モードと役倍率を考慮）
+ * 3枚の手札の静的スコアを評価（モード・役倍率・色の強さ・最強色ボーナスを考慮）
  */
 export function scoreThreeCards(
   cards: readonly [Card, Card, Card],
   mode: RoundMode,
   target: number | null,
+  colorStrength?: ColorStrengthSummary,
 ): number {
   const ev = evaluateHand(cards);
-  if (ev.rank === 'straight_flush') return 200 + ev.sum;
-  if (ev.rank === 'three_of_a_kind') return 140 + ev.sum;
+  const colorSum = colorStrength
+    ? calculateHandColorStrengthSum(cards, colorStrength)
+    : 0;
+  const strongestBonus =
+    colorStrength && hasStrongestColor(cards, colorStrength) ? 3.5 : 0;
+
+  if (ev.rank === 'straight_flush') return 220 + ev.sum + colorSum * 0.5;
+  if (ev.rank === 'three_of_a_kind') return 150 + ev.sum + colorSum * 0.5;
 
   let base = 0;
   if (mode === 'high_sum') {
-    base = ev.sum * 3.2 + ev.maxCard * 0.4;
+    base = ev.sum * 3.4 + colorSum * 0.8 + ev.maxCard * 0.35;
   } else if (mode === 'target') {
-    const t = target ?? 13;
+    const t = target ?? 12;
     const diff = Math.abs(ev.sum - t);
-    const notOverBonus = ev.sum <= t ? 1.5 : 0;
-    base = Math.max(0, 60 - diff * 6) + notOverBonus + ev.maxCard * 0.3;
+    const notOverBonus = ev.sum <= t ? 1.8 : 0;
+    base = Math.max(0, 62 - diff * 6.5) + notOverBonus + colorSum * 0.7 + ev.maxCard * 0.25;
   } else {
-    // low_sum
-    base = (27 - ev.sum) * 3.2 + (9 - ev.maxCard) * 0.4;
+    base = (24 - ev.sum) * 3.4 + colorSum * 0.8 + (8 - ev.maxCard) * 0.35;
   }
 
-  const multBonus = ev.multiplier > 1 ? 14 : 0;
-  return base * (ev.multiplier > 1 ? 1.12 : 1) + multBonus;
+  const multBonus = ev.multiplier > 1 ? 15 : 0;
+  return base * (ev.multiplier > 1 ? 1.12 : 1) + multBonus + strongestBonus;
 }
 
 function getKnownCardsFromObservation(obs: SeatObservation): Card[] {
-  const known: Card[] = [...obs.publicCards];
+  const known: Card[] = [...obs.publicCards, ...obs.visibleUsedCards];
   if (obs.ownSlots) {
     known.push(...obs.ownSlots, ...obs.ownReserve);
   } else {
@@ -67,49 +80,108 @@ function getKnownCardsFromObservation(obs: SeatObservation): Card[] {
 
 /**
  * 観測可能な情報のみを使って勝率を推定する。
- * 相手の公開札が2枚のときは残り未公開札すべてに対して厳密計算を行う。
+ * - 相手の公開札が2枚かつ相手が公開札交換していた場合は、相手の左札も公開情報として確定計算
+ * - 相手の公開札が2枚で左札が未公開の場合は、残り未確認札すべてに対して厳密列挙
  */
 export function estimateWinProbability(
   obs: SeatObservation,
   ownCards: readonly [Card, Card, Card],
   rng: SeededRng,
   difficulty: CpuDifficulty,
-): { winProb: number; tieProb: number; ownEval: HandEvaluation } {
+  overridePublicCards?: readonly Card[],
+): {
+  winProb: number;
+  tieProb: number;
+  ownEval: HandEvaluation;
+  hasStrongest: boolean;
+} {
   const mode = obs.mode ?? 'high_sum';
   const target =
     mode === 'target'
       ? (obs.target ?? calculateTargetValue(obs.publicCards))
       : null;
 
+  const activePublic = overridePublicCards ?? obs.publicCards;
+  const strength = calculateColorStrength(activePublic);
   const ownEval = evaluateHand(ownCards);
-  const unknown = getUnknownCards(getKnownCardsFromObservation(obs));
+  const ownColorSum = calculateHandColorStrengthSum(ownCards, strength);
+  const hasStrongest = hasStrongestColor(ownCards, strength);
+
+  const known = getKnownCardsFromObservation(obs);
+  if (overridePublicCards) {
+    known.push(...overridePublicCards);
+  }
+  const unknown = getUnknownCards(known);
   const oppVisible = obs.opponentVisibleSlots.filter(
     (c): c is Card => c !== null,
   );
+
+  // 相手が公開札とすり替えを行っていた場合、相手の新しい左札は公開情報として確定している
+  const oppSeat = obs.seat === 'player' ? 'cpu' : 'player';
+  const oppPublicSwap = [...obs.publicSwapEvents]
+    .reverse()
+    .find((ev) => ev.actor === oppSeat);
 
   let wins = 0;
   let ties = 0;
   let total = 0;
 
-  if (oppVisible.length === 2 && unknown.length >= 1) {
-    // 厳密列挙（相手の残り1枚を全未公開札で評価）
+  if (oppVisible.length === 2 && oppPublicSwap) {
+    const oppCards: [Card, Card, Card] = [
+      oppPublicSwap.takenCard,
+      oppVisible[0],
+      oppVisible[1],
+    ];
+    const oppEval = evaluateHand(oppCards);
+    const oppColorSum = calculateHandColorStrengthSum(oppCards, strength);
+    const cmp = compareShowdownHands(
+      ownEval,
+      oppEval,
+      mode,
+      target,
+      ownColorSum,
+      oppColorSum,
+    );
+    wins = cmp.winner === 'player' ? 1 : 0;
+    ties = cmp.winner === 'tie' ? 1 : 0;
+    total = 1;
+  } else if (oppVisible.length === 2 && unknown.length >= 1) {
     const [o1, o2] = oppVisible;
     for (const cand of unknown) {
-      const oppEval = evaluateHand([cand, o1, o2]);
-      const cmp = compareShowdownHands(ownEval, oppEval, mode, target);
+      const oppCards: [Card, Card, Card] = [cand, o1, o2];
+      const oppEval = evaluateHand(oppCards);
+      const oppColorSum = calculateHandColorStrengthSum(oppCards, strength);
+      const cmp = compareShowdownHands(
+        ownEval,
+        oppEval,
+        mode,
+        target,
+        ownColorSum,
+        oppColorSum,
+      );
       if (cmp.winner === 'player') wins += 1;
       else if (cmp.winner === 'tie') ties += 1;
       total += 1;
     }
   } else if (oppVisible.length === 1 && unknown.length >= 2) {
-    const sampleCount = difficulty === 'hard' ? 48 : difficulty === 'normal' ? 28 : 16;
+    const sampleCount =
+      difficulty === 'hard' ? 44 : difficulty === 'normal' ? 28 : 16;
     const o1 = oppVisible[0];
     for (let s = 0; s < sampleCount; s++) {
       const i = rng.nextInt(unknown.length);
       let j = rng.nextInt(unknown.length - 1);
       if (j >= i) j += 1;
-      const oppEval = evaluateHand([unknown[i], unknown[j], o1]);
-      const cmp = compareShowdownHands(ownEval, oppEval, mode, target);
+      const oppCards: [Card, Card, Card] = [unknown[i], unknown[j], o1];
+      const oppEval = evaluateHand(oppCards);
+      const oppColorSum = calculateHandColorStrengthSum(oppCards, strength);
+      const cmp = compareShowdownHands(
+        ownEval,
+        oppEval,
+        mode,
+        target,
+        ownColorSum,
+        oppColorSum,
+      );
       if (cmp.winner === 'player') wins += 1;
       else if (cmp.winner === 'tie') ties += 1;
       total += 1;
@@ -119,7 +191,15 @@ export function estimateWinProbability(
     for (let s = 0; s < sampleCount; s++) {
       const picked = rng.shuffle(unknown).slice(0, 3) as [Card, Card, Card];
       const oppEval = evaluateHand(picked);
-      const cmp = compareShowdownHands(ownEval, oppEval, mode, target);
+      const oppColorSum = calculateHandColorStrengthSum(picked, strength);
+      const cmp = compareShowdownHands(
+        ownEval,
+        oppEval,
+        mode,
+        target,
+        ownColorSum,
+        oppColorSum,
+      );
       if (cmp.winner === 'player') wins += 1;
       else if (cmp.winner === 'tie') ties += 1;
       total += 1;
@@ -127,29 +207,28 @@ export function estimateWinProbability(
   }
 
   if (total === 0) {
-    return { winProb: 0.5, tieProb: 0, ownEval };
+    return { winProb: 0.5, tieProb: 0, ownEval, hasStrongest };
   }
 
   let winProb = wins / total;
   const tieProb = ties / total;
 
-  // 相手がすり替え宣言済みの最終ベットでは、相手の手が強化されている可能性を織り込む
-  if (obs.opponentSwapDeclared === true && obs.phase === 'bet_3') {
-    const penaltyFactor = difficulty === 'hard' ? 0.08 : 0.05;
+  // 相手が非公開のすり替え（控え交換またはフリ）を宣言していた場合、強化の可能性を少し織り込む
+  if (obs.opponentSwapDeclared === true && !oppPublicSwap && obs.phase === 'bet_3') {
+    const penaltyFactor = difficulty === 'hard' ? 0.07 : 0.04;
     winProb = Math.max(0.02, winProb - penaltyFactor);
   }
 
-  // easyは評価にノイズを混ぜて人間的なムラを作る
   if (difficulty === 'easy') {
     const noise = (rng.next() - 0.5) * 0.24;
     winProb = Math.min(0.98, Math.max(0.02, winProb + noise));
   }
 
-  return { winProb, tieProb, ownEval };
+  return { winProb, tieProb, ownEval, hasStrongest };
 }
 
 /**
- * R3のモード選択（手札5枚と公開10枚から最も有利なモードを選ぶ）
+ * R3のモード選択（手札5枚と初期公開札から最も有利なモードを選ぶ）
  */
 export function cpuChooseR3Mode(
   obs: SeatObservation,
@@ -172,12 +251,15 @@ export function cpuChooseR3Mode(
   for (const mode of available) {
     let modeBest = -Infinity;
     for (const combo of combos) {
-      const s = scoreThreeCards(combo, mode, mode === 'target' ? target : null);
+      const s = scoreThreeCards(
+        combo,
+        mode,
+        mode === 'target' ? target : null,
+        obs.colorStrength,
+      );
       if (s > modeBest) modeBest = s;
     }
-    // モード間のスケール差を軽く正規化
-    const normalized =
-      mode === 'target' ? modeBest * 1.05 : modeBest;
+    const normalized = mode === 'target' ? modeBest * 1.05 : modeBest;
     if (normalized > bestScore) {
       bestScore = normalized;
       bestMode = mode;
@@ -204,7 +286,7 @@ export function cpuChooseSlots(
   const combos = combinations3(obs.ownDealtHand);
   const scored = combos.map((combo) => ({
     combo,
-    score: scoreThreeCards(combo, mode, target),
+    score: scoreThreeCards(combo, mode, target, obs.colorStrength),
   }));
   scored.sort((a, b) => b.score - a.score);
 
@@ -215,21 +297,17 @@ export function cpuChooseSlots(
     chosenCombo = scored[1].combo;
   }
 
-  // 公開順の戦略的並び替え:
-  // [0]=左(最後公開/すり替え枠), [1]=中(2番目), [2]=右(1番目)
   const ordered = [...chosenCombo];
   if (difficulty === 'easy') {
     const shuffled = rng.shuffle(ordered);
     return [shuffled[0].id, shuffled[1].id, shuffled[2].id];
   }
 
-  // 強い札や役を隠すため、高数字（または特徴的な札）を左に隠しやすくする
   ordered.sort((a, b) => b.number - a.number);
   if (mode === 'low_sum') {
     ordered.reverse();
   }
 
-  // 常に同じパターンだと読まれるので確率で右と中・左を入れ替える
   if (rng.next() < (difficulty === 'hard' ? 0.3 : 0.25)) {
     const tmp = ordered[0];
     ordered[0] = ordered[1];
@@ -239,60 +317,94 @@ export function cpuChooseSlots(
   return [ordered[0].id, ordered[1].id, ordered[2].id];
 }
 
+function evaluateSwapCandidateEv(
+  obs: SeatObservation,
+  cand: Card,
+  isPublicSwap: boolean,
+  rng: SeededRng,
+  difficulty: CpuDifficulty,
+): { ev: number; winProb: number } {
+  const [oldLeft, center, right] = obs.ownSlots!;
+  const overridePublic = isPublicSwap
+    ? obs.publicCards.map((c) => (c.id === cand.id ? oldLeft : c))
+    : undefined;
+
+  const est = estimateWinProbability(
+    obs,
+    [cand, center, right],
+    rng,
+    difficulty,
+    overridePublic,
+  );
+  const minPot = obs.round >= 3 ? obs.config.minPotFromR3 : 1;
+  const showdownPot = Math.max(minPot, 3 + obs.totalRaises);
+  const colorBonus = est.hasStrongest ? 1 : 0;
+  // 公開札交換は自分の左札が相手に割れるため、わずかな情報開示コストを加味する
+  const infoCost = isPublicSwap ? 0.22 : 0;
+  const ev =
+    est.winProb * (showdownPot * est.ownEval.multiplier + colorBonus) -
+    (1 - est.winProb - est.tieProb) * (showdownPot + obs.config.swapPenalty) -
+    infoCost;
+  return { ev, winProb: est.winProb };
+}
+
 /**
- * すり替え宣言をするかどうかを決定する（実交換の期待値 + 強手のフリ + 弱手ブラフ）
+ * すり替え宣言をするかどうかを決定する（控え交換＋公開札交換の改善幅・強手のフリ・弱手ブラフを考慮）
  */
 export function cpuChooseSwapDeclaration(
   obs: SeatObservation,
   rng: SeededRng,
   difficulty: CpuDifficulty,
 ): boolean {
-  if (!obs.ownSlots || obs.ownReserve.length === 0) return false;
-
+  if (!obs.ownSlots) return false;
   const [left, center, right] = obs.ownSlots;
-  const currentEst = estimateWinProbability(obs, [left, center, right], rng, difficulty);
-  const currentEv =
-    currentEst.winProb * currentEst.ownEval.multiplier -
-    (1 - currentEst.winProb - currentEst.tieProb);
 
-  let bestAltEv = currentEv;
+  const currentEst = estimateWinProbability(obs, [left, center, right], rng, difficulty);
+  const minPot = obs.round >= 3 ? obs.config.minPotFromR3 : 1;
+  const showdownPot = Math.max(minPot, 3 + obs.totalRaises);
+  const currentBonus = currentEst.hasStrongest ? 1 : 0;
+  const currentEv =
+    currentEst.winProb * (showdownPot * currentEst.ownEval.multiplier + currentBonus) -
+    (1 - currentEst.winProb - currentEst.tieProb) * showdownPot;
+
+  let bestAltEv = -Infinity;
   let bestAltWinProb = currentEst.winProb;
 
   for (const res of obs.ownReserve) {
-    const altEst = estimateWinProbability(obs, [res, center, right], rng, difficulty);
-    const altEv =
-      altEst.winProb * altEst.ownEval.multiplier -
-      (1 - altEst.winProb - altEst.tieProb);
-    if (altEv > bestAltEv) {
-      bestAltEv = altEv;
-      bestAltWinProb = altEst.winProb;
+    const r = evaluateSwapCandidateEv(obs, res, false, rng, difficulty);
+    if (r.ev > bestAltEv) {
+      bestAltEv = r.ev;
+      bestAltWinProb = r.winProb;
+    }
+  }
+  for (const pub of obs.publicCards) {
+    const r = evaluateSwapCandidateEv(obs, pub, true, rng, difficulty);
+    if (r.ev > bestAltEv) {
+      bestAltEv = r.ev;
+      bestAltWinProb = r.winProb;
     }
   }
 
   const gain = bestAltEv - currentEv;
-  const penaltyRisk =
-    (1 - bestAltWinProb) * (obs.config.swapPenalty / Math.max(3, obs.currentPot + 1)) * 0.5;
-
-  // 1. 実交換で明確に有利になる場合（相手公開札を見ての軌道修正）
   const threshold =
-    difficulty === 'hard' ? 0.04 : difficulty === 'normal' ? 0.035 : 0.02;
-  if (gain - penaltyRisk > threshold) {
+    difficulty === 'hard' ? 0.35 : difficulty === 'normal' ? 0.4 : 0.3;
+  if (gain > threshold) {
     return true;
   }
 
-  // 2. 強い手での「フリ（交換しない宣言）」によるブラフ
-  if (currentEst.winProb >= 0.72) {
+  // 強い手での「フリ」
+  if (currentEst.winProb >= 0.74) {
     const fakeRate =
-      difficulty === 'hard' ? 0.16 : difficulty === 'normal' ? 0.12 : 0.08;
+      difficulty === 'hard' ? 0.14 : difficulty === 'normal' ? 0.1 : 0.06;
     if (rng.next() < fakeRate) {
       return true;
     }
   }
 
-  // 3. 弱い手でのブラフ宣言（プレッシャーをかけてフォールドを狙う）
-  if (currentEst.winProb <= 0.34 && bestAltWinProb <= 0.44) {
+  // 弱い手でのブラフ宣言
+  if (currentEst.winProb <= 0.32 && bestAltWinProb <= 0.42) {
     const bluffRate =
-      difficulty === 'hard' ? 0.15 : difficulty === 'normal' ? 0.12 : 0.1;
+      difficulty === 'hard' ? 0.12 : difficulty === 'normal' ? 0.09 : 0.08;
     if (rng.next() < bluffRate) {
       return true;
     }
@@ -302,7 +414,7 @@ export function cpuChooseSwapDeclaration(
 }
 
 /**
- * すり替え宣言後に [元の左札, 控え1, 控え2] から1枚を秘密裏に選ぶ
+ * すり替え宣言後に [元の左札(フリ), 控え2枚, 共通公開札] から1枚を選ぶ
  */
 export function cpuChooseSwapCard(
   obs: SeatObservation,
@@ -312,26 +424,33 @@ export function cpuChooseSwapCard(
   if (!obs.ownSlots) {
     throw new Error('CPU has no slots to swap');
   }
-  const [left, center, right] = obs.ownSlots;
-  const candidates: Card[] = [left, ...obs.ownReserve];
+  const [left] = obs.ownSlots;
+
+  const candidates: Array<{ card: Card; isPublic: boolean }> = [
+    { card: left, isPublic: false },
+    ...obs.ownReserve.map((c) => ({ card: c, isPublic: false })),
+    ...obs.publicCards.map((c) => ({ card: c, isPublic: true })),
+  ];
 
   let bestCard = left;
-  let bestScore = -Infinity;
+  let bestEv = -Infinity;
 
-  for (const cand of candidates) {
-    const est = estimateWinProbability(obs, [cand, center, right], rng, difficulty);
-    const ev =
-      est.winProb * (obs.currentPot * est.ownEval.multiplier) -
-      (1 - est.winProb - est.tieProb) * (obs.currentPot + obs.config.swapPenalty);
-    if (ev > bestScore) {
-      bestScore = ev;
-      bestCard = cand;
+  for (const item of candidates) {
+    const { ev } = evaluateSwapCandidateEv(
+      obs,
+      item.card,
+      item.isPublic,
+      rng,
+      difficulty,
+    );
+    if (ev > bestEv) {
+      bestEv = ev;
+      bestCard = item.card;
     }
   }
 
-  // easyは稀に次点を選ぶ
-  if (difficulty === 'easy' && candidates.length >= 2 && rng.next() < 0.15) {
-    return rng.pick(candidates).id;
+  if (difficulty === 'easy' && candidates.length >= 2 && rng.next() < 0.12) {
+    return rng.pick(candidates).card.id;
   }
 
   return bestCard.id;
@@ -352,7 +471,7 @@ export function cpuChooseBetAction(
   if (allowed.length === 1) return allowed[0];
   if (!obs.ownSlots) return allowed[0];
 
-  const { winProb, tieProb, ownEval } = estimateWinProbability(
+  const { winProb, tieProb, ownEval, hasStrongest } = estimateWinProbability(
     obs,
     obs.ownSlots,
     rng,
@@ -362,27 +481,25 @@ export function cpuChooseBetAction(
   const pot = obs.currentPot;
   const ownSwapPenalty = obs.ownSwapDeclared ? obs.config.swapPenalty : 0;
   const oppSwapPenalty = obs.opponentSwapDeclared ? obs.config.swapPenalty : 0;
+  const ownColorBonus = hasStrongest ? 1 : 0;
 
-  // 相手がレイズしている場面（call / raise / fold）
   if (obs.betting?.facingRaise) {
-    // フォールド時は提示中pt（倍率なし）の損失。継続すると3枚目公開でpt増＋相手の役倍率リスクがある
     const minPot = obs.round >= 3 ? obs.config.minPotFromR3 : 1;
     const expectedShowdownPot = Math.max(minPot, 3 + obs.totalRaises);
     const expectedOppMult = obs.opponentSwapDeclared ? 1.32 : 1.24;
 
     const foldEv = -(pot + ownSwapPenalty);
     const callEv =
-      winProb * (expectedShowdownPot * ownEval.multiplier + oppSwapPenalty) -
-      loseProb * (expectedShowdownPot * expectedOppMult + ownSwapPenalty);
+      winProb *
+        (expectedShowdownPot * ownEval.multiplier + ownColorBonus + oppSwapPenalty) -
+      loseProb * (expectedShowdownPot * expectedOppMult + 0.65 + ownSwapPenalty);
 
-    // 強い手ならリレイズを検討
     const reraiseThreshold =
       difficulty === 'hard' ? 0.72 : difficulty === 'normal' ? 0.75 : 0.8;
     if (allowed.includes('raise') && winProb >= reraiseThreshold && rng.next() < 0.6) {
       return 'raise';
     }
 
-    // 時々ブラフリレイズ
     const bluffReraiseRate =
       difficulty === 'hard' ? 0.08 : difficulty === 'normal' ? 0.05 : 0.04;
     if (
@@ -394,7 +511,6 @@ export function cpuChooseBetAction(
       return 'raise';
     }
 
-    // コール vs フォールドの判定（序盤はすり替え余地があるためやや粘る）
     const stageMargin =
       obs.phase === 'bet_1' ? -0.5 : obs.phase === 'bet_2' ? -0.15 : 0.15;
     const difficultyBias =
@@ -404,7 +520,6 @@ export function cpuChooseBetAction(
       return 'call';
     }
 
-    // すり替え直後に相手へ押された場合、少しブラフキャッチも混ぜる
     if (obs.phase === 'bet_3' && winProb >= 0.32 && rng.next() < 0.25) {
       return 'call';
     }
@@ -412,7 +527,6 @@ export function cpuChooseBetAction(
     return allowed.includes('fold') ? 'fold' : 'call';
   }
 
-  // レイズに直面していない場面（check / raise）
   if (allowed.includes('raise')) {
     const valueRaiseThreshold =
       obs.phase === 'bet_3'
@@ -424,17 +538,16 @@ export function cpuChooseBetAction(
           : 0.68;
 
     if (winProb >= valueRaiseThreshold) {
-      const valueRaiseFreq = ownEval.multiplier >= 1.5 ? 0.82 : 0.65;
+      const valueRaiseFreq = ownEval.multiplier >= 1.5 || hasStrongest ? 0.8 : 0.64;
       if (rng.next() < valueRaiseFreq) {
         return 'raise';
       }
     }
 
-    // ブラフレイズ（特にすり替え宣言後のbet_3はブラフを少し増やす）
     let bluffProb =
       difficulty === 'hard' ? 0.14 : difficulty === 'normal' ? 0.1 : 0.08;
     if (obs.phase === 'bet_3' && obs.ownSwapDeclared) {
-      bluffProb += 0.12;
+      bluffProb += 0.1;
     }
     if (winProb < 0.42 && rng.next() < bluffProb) {
       return 'raise';
